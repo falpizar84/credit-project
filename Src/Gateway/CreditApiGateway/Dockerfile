@@ -8,10 +8,10 @@ USER app
 FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 ARG configuration=Release
 WORKDIR /src
-COPY ["src/CreditApiGateway/CreditApiGateway.csproj", "src/CreditApiGateway/"]
-RUN dotnet restore "src/CreditApiGateway/CreditApiGateway.csproj"
+COPY ["Src/Gateway/CreditApiGateway/CreditApiGateway.csproj", "Src/Gateway/CreditApiGateway/"]
+RUN dotnet restore "Src/Gateway/CreditApiGateway/CreditApiGateway.csproj"
 COPY . .
-WORKDIR "/src/src/CreditApiGateway"
+WORKDIR "/src/Src/Gateway/CreditApiGateway"
 RUN dotnet build "CreditApiGateway.csproj" -c $configuration -o /app/build
 
 FROM build AS publish

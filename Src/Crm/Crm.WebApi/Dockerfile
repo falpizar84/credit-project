@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 FROM mcr.microsoft.com/dotnet/aspnet:9.0 AS base
 USER $APP_UID
 WORKDIR /app
@@ -7,20 +8,20 @@ EXPOSE 8081
 FROM mcr.microsoft.com/dotnet/sdk:9.0 AS build
 ARG BUILD_CONFIGURATION=Release
 WORKDIR /src
-COPY ["src/crm/Crm.WebApi/Crm.WebApi.csproj", "src/crm/Crm.WebApi/"]
-COPY ["src/crm/Crm.Application/Crm.Application.csproj", "src/crm/Crm.Application/"]
-COPY ["src/crm/Crm.Domain/Crm.Domain.csproj", "src/crm/Crm.Domain/"]
-COPY ["src/crm/Crm.Infrastructure/Crm.Infrastructure.csproj", "src/crm/Crm.Infrastructure/"]
-COPY ["src/shared/SharedKernel/SharedKernel.csproj", "src/shared/SharedKernel/"]
-COPY ["src/shared/SmartCore.Telemetry/SmartCore.Telemetry.csproj", "src/shared/SmartCore.Telemetry/"]
-RUN dotnet restore "src/crm/Crm.WebApi/Crm.WebApi.csproj"
+COPY ["Src/Crm/Crm.WebApi/Crm.WebApi.csproj", "Src/Crm/Crm.WebApi/"]
+COPY ["Src/Crm/Crm.Application/Crm.Application.csproj", "Src/Crm/Crm.Application/"]
+COPY ["Src/Crm/Crm.Domain/Crm.Domain.csproj", "Src/Crm/Crm.Domain/"]
+COPY ["Src/Crm/Crm.Infrastructure/Crm.Infrastructure.csproj", "Src/Crm/Crm.Infrastructure/"]
+RUN --mount=type=secret,id=nuget_config,target=/root/.nuget/NuGet/NuGet.Config \
+    dotnet restore "Src/Crm/Crm.WebApi/Crm.WebApi.csproj"
 COPY . .
-WORKDIR "/src/src/crm/Crm.WebApi"
+WORKDIR "/src/Src/Crm/Crm.WebApi"
 RUN dotnet build "Crm.WebApi.csproj" -c $BUILD_CONFIGURATION -o /app/build
 
 FROM build AS publish
 ARG BUILD_CONFIGURATION=Release
-RUN dotnet publish "Crm.WebApi.csproj" -c $BUILD_CONFIGURATION -o /app/publish /p:UseAppHost=false
+RUN --mount=type=secret,id=nuget_config,target=/root/.nuget/NuGet/NuGet.Config \
+    dotnet publish "Crm.WebApi.csproj" -c $BUILD_CONFIGURATION -o /app/publish /p:UseAppHost=false
 
 FROM base AS final
 WORKDIR /app

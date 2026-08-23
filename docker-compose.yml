@@ -4,8 +4,8 @@ services:
   # --- API GATEWAY (YARP) ---
   api-gateway:
     build:
-      context: ../CreditApiGateway # Ruta al código del Gateway
-      dockerfile: Dockerfile
+      context: . # Raíz del monorepo (necesario para que el Dockerfile pueda copiar Src/)
+      dockerfile: Src/Gateway/CreditApiGateway/Dockerfile
     container_name: credit_api_gateway
     ports:
       - "5000:8080" # Puerto expuesto al exterior (Host:Contenedor)
@@ -18,8 +18,10 @@ services:
   # --- CREDIT BACKEND ---
   credit-backend:
     build:
-      context: ../CreditBackend # Ruta al repositorio de Credit
-      dockerfile: Dockerfile
+      context: . # Raíz del monorepo
+      dockerfile: Src/Core/CreditSystem.Api/Dockerfile
+      secrets:
+        - nuget_config # Feed privado (SmartCore.*) inyectado solo durante el build, nunca en la imagen
     container_name: credit_backend
     expose:
       - "8080" # Solo accesible dentro de la red privada
@@ -29,8 +31,10 @@ services:
   # --- CRM BACKEND ---
   crm-backend:
     build:
-      context: ../CrmBackend # Ruta al repositorio de CRM
-      dockerfile: Dockerfile
+      context: . # Raíz del monorepo
+      dockerfile: Src/Crm/Crm.WebApi/Dockerfile
+      secrets:
+        - nuget_config # Feed privado (SmartCore.*, SharedKernel) inyectado solo durante el build, nunca en la imagen
     container_name: crm_backend
     expose:
       - "8080" # Solo accesible dentro de la red privada
@@ -41,3 +45,8 @@ services:
 networks:
   internal-network:
     driver: bridge
+
+# --- SECRETS (solo para build; BuildKit los monta en RUN y no quedan en las capas de la imagen) ---
+secrets:
+  nuget_config:
+    file: ${NUGET_CONFIG_PATH:-${HOME}/.nuget/NuGet/NuGet.Config}
