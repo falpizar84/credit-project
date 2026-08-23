@@ -1,0 +1,43 @@
+version: '3.8'
+
+services:
+  # --- API GATEWAY (YARP) ---
+  api-gateway:
+    build:
+      context: ../CreditApiGateway # Ruta al código del Gateway
+      dockerfile: Dockerfile
+    container_name: credit_api_gateway
+    ports:
+      - "5000:8080" # Puerto expuesto al exterior (Host:Contenedor)
+    networks:
+      - internal-network
+    depends_on:
+      - credit-backend
+      - crm-backend
+
+  # --- CREDIT BACKEND ---
+  credit-backend:
+    build:
+      context: ../CreditBackend # Ruta al repositorio de Credit
+      dockerfile: Dockerfile
+    container_name: credit_backend
+    expose:
+      - "8080" # Solo accesible dentro de la red privada
+    networks:
+      - internal-network
+
+  # --- CRM BACKEND ---
+  crm-backend:
+    build:
+      context: ../CrmBackend # Ruta al repositorio de CRM
+      dockerfile: Dockerfile
+    container_name: crm_backend
+    expose:
+      - "8080" # Solo accesible dentro de la red privada
+    networks:
+      - internal-network
+
+# --- REDES ---
+networks:
+  internal-network:
+    driver: bridge
