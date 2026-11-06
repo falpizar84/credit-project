@@ -22,6 +22,9 @@ public static class RiskMatrixError
     public static readonly Error NotDraft =
         Error.Problem("RiskMatrix.NotDraft", "Only matrices in Draft status can be activated");
 
+    public static readonly Error InvalidPricingBand =
+        Error.Problem("RiskMatrix.InvalidPricingBand", "Each pricing band must have MinScore less than or equal to MaxScore");
+
     public static readonly Error NoActiveMatrix =
         Error.Problem("RiskMatrix.NoActiveMatrix", "No active risk matrix found. Activate a matrix before submitting applications");
 }

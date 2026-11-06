@@ -36,12 +36,32 @@ public class RiskMatrixRepository : IRiskMatrixRepository
 
     public Task UpdateAsync(RiskMatrix matrix, CancellationToken cancellationToken = default)
     {
-        _context.RiskMatrices.Update(matrix);
+        // Persiste solo los campos de la matriz. Update() marcaría todo el grafo (MatrixRules y RiskRule), y como
+        // las versiones de una matriz comparten reglas, dos matrices en la misma unidad de trabajo provocarían
+        // "another instance with the same key value ... is already being tracked".
+        // Las asociaciones de una matriz son inmutables una vez creada, así que no hay nada que actualizar en ellas.
+        var stub = new RiskMatrix { Id = matrix.Id };
+        var entry = _context.RiskMatrices.Attach(stub);
+        entry.CurrentValues.SetValues(matrix);
+        entry.State = EntityState.Modified;
         return Task.CompletedTask;
     }
 
-    public async Task<IReadOnlyList<RiskMatrix>> ListAsync(CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<RiskMatrix>> ListAsync(string? status = null, CancellationToken cancellationToken = default)
     {
-        return await _context.RiskMatrices.ToListAsync(cancellationToken);
+        var query = _context.RiskMatrices.AsQueryable();
+        if (status is not null)
+            query = query.Where(m => m.Status == status);
+
+        return await query
+            .OrderByDescending(m => m.CreatedAt)
+            .ToListAsync(cancellationToken);
+    }
+
+    public Task RemoveAsync(RiskMatrix matrix, CancellationToken cancellationToken = default)
+    {
+        // Stub con solo la clave: el borrado en cascada de risk_matrix_rules lo hace la BD y las reglas no se tocan.
+        _context.RiskMatrices.Remove(new RiskMatrix { Id = matrix.Id });
+        return Task.CompletedTask;
     }
 }

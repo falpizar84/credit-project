@@ -17,6 +17,10 @@
     </ItemGroup>
 
     <ItemGroup>
+      <InternalsVisibleTo Include="Crm.Tests" />
+    </ItemGroup>
+
+    <ItemGroup>
       <ProjectReference Include="../Crm.Domain/Crm.Domain.csproj" />
     </ItemGroup>
 

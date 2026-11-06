@@ -14,11 +14,9 @@ internal sealed class CreateRiskRuleCommandHandler(IUnitOfWork unitOfWork)
 {
     public async Task<Result<RiskRuleDto>> Handle(CreateRiskRuleCommand request, CancellationToken cancellationToken)
     {
-        if (request.Dto.Weight <= 0)
-            return Result.Failure<RiskRuleDto>(RiskRuleError.InvalidWeight);
-
-        if (!Domain.RiskEngine.RuleType.All.Contains(request.Dto.RuleType))
-            return Result.Failure<RiskRuleDto>(RiskRuleError.UnknownType);
+        var validation = RiskRule.ValidateDefinition(request.Dto.RuleType, request.Dto.Weight);
+        if (validation.IsFailure)
+            return Result.Failure<RiskRuleDto>(validation.Error);
 
         var rule = new RiskRule
         {

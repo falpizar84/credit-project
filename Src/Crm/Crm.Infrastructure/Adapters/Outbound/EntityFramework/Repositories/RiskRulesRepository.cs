@@ -27,4 +27,41 @@ public class RiskRulesRepository : IRiskRulesRepository
     {
         return await _context.RiskRules.ToListAsync(cancellationToken);
     }
+
+    public Task UpdateAsync(RiskRule rule, CancellationToken cancellationToken = default)
+    {
+        _context.RiskRules.Update(rule);
+        return Task.CompletedTask;
+    }
+
+    public Task RemoveAsync(RiskRule rule, CancellationToken cancellationToken = default)
+    {
+        // Stub con solo la clave: evita arrastrar el grafo cargado (con NoTracking) al borrado.
+        _context.RiskRules.Remove(new RiskRule { Id = rule.Id });
+        return Task.CompletedTask;
+    }
+
+    public async Task<IReadOnlySet<Guid>> GetExistingIdsAsync(IReadOnlyCollection<Guid> ids, CancellationToken cancellationToken = default)
+    {
+        var existing = await _context.RiskRules
+            .Where(r => ids.Contains(r.Id))
+            .Select(r => r.Id)
+            .ToListAsync(cancellationToken);
+        return existing.ToHashSet();
+    }
+
+    public async Task<bool> IsUsedByNonDraftMatrixAsync(Guid ruleId, CancellationToken cancellationToken = default)
+    {
+        return await _context.RiskMatrixRules
+            .AnyAsync(mr => mr.RiskRuleId == ruleId && mr.RiskMatrix.Status != RiskMatrixStatus.Draft, cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<RiskMatrixReference>> GetReferencingMatricesAsync(Guid ruleId, CancellationToken cancellationToken = default)
+    {
+        return await _context.RiskMatrixRules
+            .Where(mr => mr.RiskRuleId == ruleId)
+            .Select(mr => new RiskMatrixReference(mr.RiskMatrix.Id, mr.RiskMatrix.Name, mr.RiskMatrix.Version, mr.RiskMatrix.Status))
+            .Distinct()
+            .ToListAsync(cancellationToken);
+    }
 }

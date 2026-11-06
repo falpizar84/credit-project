@@ -15,12 +15,13 @@ public class RiskEngineCreateMatrix : IEndpoint
             var result = await mediator.Send(new CreateRiskMatrixCommand(dto), ct);
             return result.Match(
                 matrix => Results.Created($"/api/v1/risk-matrices/{matrix.Id}", matrix),
-                errors => Results.BadRequest(errors));
+                RiskEngineResults.FromError);
         })
         .WithName("CreateRiskMatrix")
         .WithTags("RiskEngine")
         .Produces<RiskMatrixDto>(StatusCodes.Status201Created)
         .Produces(StatusCodes.Status400BadRequest)
+        .Produces(StatusCodes.Status404NotFound)
         .Produces(StatusCodes.Status422UnprocessableEntity)
         .WithOpenApi()
         .MapToApiVersion(new ApiVersion(1, 0));

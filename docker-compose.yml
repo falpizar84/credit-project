@@ -8,7 +8,7 @@ services:
       dockerfile: Src/Gateway/CreditApiGateway/Dockerfile
     container_name: credit_api_gateway
     ports:
-      - "5000:8080" # Puerto expuesto al exterior (Host:Contenedor)
+      - "5000:5000" # Puerto expuesto al exterior (Host:Contenedor) — el Dockerfile del Gateway fija ASPNETCORE_URLS=http://+:5000
     networks:
       - internal-network
     depends_on:
@@ -23,6 +23,11 @@ services:
       secrets:
         - nuget_config # Feed privado (SmartCore.*) inyectado solo durante el build, nunca en la imagen
     container_name: credit_backend
+    environment:
+      # Development carga appsettings.Development.json (ConnectionStrings, RabbitMqSettings, Jobs, etc.)
+      # apuntando al Postgres/RabbitMQ remotos ya usados en desarrollo. También habilita /swagger,
+      # que el Gateway necesita para su Scalar API reference.
+      - ASPNETCORE_ENVIRONMENT=Development
     expose:
       - "8080" # Solo accesible dentro de la red privada
     networks:
@@ -36,6 +41,11 @@ services:
       secrets:
         - nuget_config # Feed privado (SmartCore.*, SharedKernel) inyectado solo durante el build, nunca en la imagen
     container_name: crm_backend
+    environment:
+      # Development carga appsettings.Development.json (ConnectionStrings, RabbitMqSettings, Jwt, Outbox, etc.)
+      # apuntando al Postgres/RabbitMQ remotos ya usados en desarrollo. También habilita /swagger,
+      # que el Gateway necesita para su Scalar API reference.
+      - ASPNETCORE_ENVIRONMENT=Development
     expose:
       - "8080" # Solo accesible dentro de la red privada
     networks:

@@ -4,4 +4,5 @@ public record CreateRiskMatrixDto(
     string Name,
     decimal AutoApproveThreshold,
     decimal AutoRejectThreshold,
-    List<Guid> RuleIds);
+    List<Guid> RuleIds,
+    List<PricingBandDto>? PricingBands = null);

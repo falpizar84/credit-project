@@ -418,7 +418,8 @@ public partial class CrmDbContext : DbContext
             entity.HasOne(d => d.RiskMatrix).WithMany(p => p.MatrixRules)
                 .HasForeignKey(d => d.RiskMatrixId).HasConstraintName("risk_matrix_rules_matrix_id_fkey");
             entity.HasOne(d => d.RiskRule).WithMany()
-                .HasForeignKey(d => d.RiskRuleId).HasConstraintName("risk_matrix_rules_rule_id_fkey");
+                .HasForeignKey(d => d.RiskRuleId).HasConstraintName("risk_matrix_rules_rule_id_fkey")
+                .OnDelete(DeleteBehavior.Restrict);
         });
 
         modelBuilder.Entity<RiskEvaluation>(entity =>

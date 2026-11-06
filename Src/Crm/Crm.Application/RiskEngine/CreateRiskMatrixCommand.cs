@@ -20,6 +20,16 @@ internal sealed class CreateRiskMatrixCommandHandler(IUnitOfWork unitOfWork)
         if (request.Dto.RuleIds.Count == 0)
             return Result.Failure<RiskMatrixDto>(RiskMatrixError.NoRules);
 
+        var existingRules = await unitOfWork.RiskRulesRepository.GetExistingIdsAsync(request.Dto.RuleIds, cancellationToken);
+        Guid? missing = request.Dto.RuleIds.Where(id => !existingRules.Contains(id)).Select(id => (Guid?)id).FirstOrDefault();
+        if (missing is not null)
+            return Result.Failure<RiskMatrixDto>(RiskRuleError.NotFound(missing.Value));
+
+        var pricingBands = request.Dto.PricingBands.ToDomain();
+        var bandsValidation = RiskMatrix.ValidatePricingBands(pricingBands);
+        if (bandsValidation.IsFailure)
+            return Result.Failure<RiskMatrixDto>(bandsValidation.Error);
+
         var matrix = new RiskMatrix
         {
             Id = Guid.CreateVersion7(),
@@ -28,6 +38,7 @@ internal sealed class CreateRiskMatrixCommandHandler(IUnitOfWork unitOfWork)
             Status = RiskMatrixStatus.Draft,
             AutoApproveThreshold = request.Dto.AutoApproveThreshold,
             AutoRejectThreshold = request.Dto.AutoRejectThreshold,
+            PricingBands = pricingBands,
             CreatedAt = DateTime.UtcNow
         };
 
@@ -46,8 +57,7 @@ internal sealed class CreateRiskMatrixCommandHandler(IUnitOfWork unitOfWork)
         await unitOfWork.RiskMatrixRepository.AddAsync(matrix, cancellationToken);
         await unitOfWork.SaveChangesAsync(cancellationToken);
 
-        return new RiskMatrixDto(matrix.Id, matrix.Name, matrix.Version, matrix.Status,
-            matrix.AutoApproveThreshold, matrix.AutoRejectThreshold, matrix.CreatedAt);
+        return matrix.ToDto();
     }
 }
 

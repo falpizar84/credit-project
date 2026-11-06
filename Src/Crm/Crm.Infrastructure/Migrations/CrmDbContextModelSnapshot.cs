@@ -1461,7 +1461,7 @@ namespace Crm.Infrastructure.Migrations
                     b.HasOne("Crm.Domain.RiskEngine.RiskRule", "RiskRule")
                         .WithMany()
                         .HasForeignKey("RiskRuleId")
-                        .OnDelete(DeleteBehavior.Cascade)
+                        .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired()
                         .HasConstraintName("risk_matrix_rules_rule_id_fkey");
 

@@ -11,8 +11,9 @@ app.MapReverseProxy();
 
 app.MapScalarApiReference(options =>
 {
-    options.OpenApiRoutePattern = "/swagger/v1/swagger.json";
     options.Title = "Credit API Gateway";
+    options.AddDocument("credit", "Credit System", "/swagger/credit/v1/swagger.json", isDefault: true);
+    options.AddDocument("crm", "CRM", "/swagger/crm/v1/swagger.json");
 });
 
 app.Run();

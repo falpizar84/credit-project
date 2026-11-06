@@ -8,5 +8,10 @@ public interface IRiskMatrixRepository
     Task<RiskMatrix?> GetByIdAsync(Guid id, CancellationToken cancellationToken = default);
     Task<RiskMatrix?> GetActiveAsync(CancellationToken cancellationToken = default);
     Task UpdateAsync(RiskMatrix matrix, CancellationToken cancellationToken = default);
-    Task<IReadOnlyList<RiskMatrix>> ListAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>Resúmenes de matrices (sin reglas cargadas), opcionalmente filtradas por estado.</summary>
+    Task<IReadOnlyList<RiskMatrix>> ListAsync(string? status = null, CancellationToken cancellationToken = default);
+
+    /// <summary>Elimina la matriz; sus asociaciones con reglas caen en cascada pero las reglas se conservan.</summary>
+    Task RemoveAsync(RiskMatrix matrix, CancellationToken cancellationToken = default);
 }
