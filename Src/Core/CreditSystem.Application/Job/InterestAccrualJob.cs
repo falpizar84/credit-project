@@ -1,92 +1,75 @@
 using CreditSystem.Domain.Abstractions;
-using CreditSystem.Domain.Abstractions.Services;
-using CreditSystem.Domain.Exceptions;
+using CreditSystem.Domain.Abstractions.EventStore;
 using Microsoft.Extensions.Logging;
 
 namespace CreditSystem.Application.Job;
 
+/// <summary>
+/// Devengo diario de intereses. D-00: enumera los préstamos desde el event store y es cada aggregate
+/// quien decide si le aplica el devengo (estado, saldo y fecha ya devengada).
+/// </summary>
 public class InterestAccrualJob : IInterestAccrualJob
 {
-    private readonly ILoanQueryService _queryService;
+    private readonly IContractStreamCatalog _catalog;
     private readonly ILoanContractRepository _repository;
+    private readonly TimeProvider _time;
     private readonly ILogger<InterestAccrualJob> _logger;
 
     public InterestAccrualJob(
-        ILoanQueryService queryService,
+        IContractStreamCatalog catalog,
         ILoanContractRepository repository,
+        TimeProvider time,
         ILogger<InterestAccrualJob> logger)
     {
-        _queryService = queryService;
+        _catalog = catalog;
         _repository = repository;
+        _time = time;
         _logger = logger;
     }
 
     public async Task ExecuteAsync(CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Starting interest accrual job at {Time}", DateTime.UtcNow);
+        var asOf = _time.GetUtcNow().UtcDateTime;
+        _logger.LogInformation("Starting interest accrual job at {Time}", asOf);
 
-        var activeLoans = await _queryService.GetActiveLoansForAccrualAsync(cancellationToken);
+        var accrued = 0;
+        var skipped = 0;
+        var errors = 0;
 
-        _logger.LogInformation("Found {Count} active loans for interest accrual", activeLoans.Count);
-
-        var successCount = 0;
-        var errorCount = 0;
-
-        foreach (var loan in activeLoans)
+        await foreach (var loanId in _catalog.EnumerateAsync(
+                           ContractStreamTypes.LoanContract, ct: cancellationToken))
         {
             try
             {
-                await AccrueInterestForLoanAsync(loan.LoanId, cancellationToken);
-                successCount++;
+                var aggregate = await _repository.GetByIdAsync(loanId, cancellationToken);
+                if (aggregate == null)
+                {
+                    _logger.LogWarning("Loan {LoanId} not found for interest accrual", loanId);
+                    errors++;
+                    continue;
+                }
+
+                if (!aggregate.TryAccrueInterest(asOf))
+                {
+                    skipped++;
+                    continue;
+                }
+
+                await _repository.SaveAsync(aggregate, cancellationToken);
+                accrued++;
+
+                _logger.LogDebug("Interest accrued for loan {LoanId}: {Amount}",
+                    loanId, aggregate.State.AccruedInterest.Amount);
             }
             catch (Exception ex)
             {
-                errorCount++;
-                _logger.LogError(ex, "Failed to accrue interest for loan {LoanId}", loan.LoanId);
+                errors++;
+                _logger.LogError(ex, "Failed to accrue interest for loan {LoanId}", loanId);
             }
         }
 
         _logger.LogInformation(
-            "Interest accrual job completed. Success: {Success}, Errors: {Errors}",
-            successCount, errorCount);
-    }
-
-    private async Task AccrueInterestForLoanAsync(Guid loanId, CancellationToken cancellationToken)
-    {
-        var aggregate = await _repository.GetByIdAsync(loanId, cancellationToken);
-
-        if (aggregate == null)
-        {
-            _logger.LogWarning("Loan {LoanId} not found for interest accrual", loanId);
-            return;
-        }
-
-        var periodEnd = DateTime.UtcNow.Date;
-        var periodStart = aggregate.State.LastInterestAccrualDate?.Date ?? aggregate.State.DisbursedAt?.Date ?? periodEnd.AddDays(-1);
-
-        // Skip if already accrued today
-        if (periodStart >= periodEnd)
-        {
-            _logger.LogDebug("Interest already accrued for loan {LoanId} today", loanId);
-            return;
-        }
-
-        try
-        {
-            aggregate.AccrueInterest(periodStart, periodEnd);
-        }
-        catch (DomainException ex)
-        {
-            _logger.LogWarning(
-                "Cannot accrue interest for loan {LoanId}: {Error}",
-                loanId, ex.Message);
-            return;
-        }
-
-        await _repository.SaveAsync(aggregate, cancellationToken);
-
-        _logger.LogDebug(
-            "Interest accrued for loan {LoanId}: {Amount}",
-            loanId, aggregate.State.AccruedInterest.Amount);
+            "Interest accrual job completed. Accrued: {Accrued}, Skipped: {Skipped}, Errors: {Errors}",
+            accrued, skipped, errors);
     }
 }

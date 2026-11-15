@@ -2,6 +2,7 @@ using CreditSystem.Domain.Aggregates.LoanContract.Events;
 using CreditSystem.Domain.Abstractions.Events;
 using CreditSystem.Domain.Enums;
 using CreditSystem.Domain.Exceptions;
+using CreditSystem.Domain.Services;
 using CreditSystem.Domain.Services.Amortization;
 using CreditSystem.Domain.ValueObjects;
 using PaymentWaterfall = CreditSystem.Domain.ValueObjects.PaymentWaterfall;
@@ -315,6 +316,142 @@ public class LoanContractAggregate
 
     #endregion
 
+    #region Batch Operations (D-00: el aggregate decide si la operación le aplica)
+
+    /// <summary>
+    /// Devengo diario idempotente por fecha. No hace nada (sin eventos ni excepción) si el contrato no está
+    /// Active, no tiene saldo, o ya devengó hasta <paramref name="asOfDate"/>.
+    /// </summary>
+    /// <returns>true si se emitió <see cref="InterestAccrued"/>.</returns>
+    public bool TryAccrueInterest(DateTime asOfDate)
+    {
+        if (State.Status != ContractStatus.Active || State.CurrentBalance.Amount <= 0)
+            return false;
+
+        var periodEnd = asOfDate.Date;
+        var periodStart = State.LastInterestAccrualDate?.Date
+            ?? State.DisbursedAt?.Date
+            ?? periodEnd.AddDays(-1);
+
+        if (periodStart >= periodEnd)
+            return false;
+
+        AccrueInterest(periodStart, periodEnd);
+        return true;
+    }
+
+    /// <summary>
+    /// Cuota vencida pendiente de registrar según el estado del aggregate, o null si no aplica.
+    /// Conserva la semántica vigente (cuota = pagos hechos + 1; una sola cuota vencida registrable por préstamo);
+    /// su corrección por cuota corresponde al cambio installment-level-delinquency.
+    /// </summary>
+    public OverdueInstallment? GetOverdueInstallment(DateTime asOf)
+    {
+        if (State.Status is not (ContractStatus.Active or ContractStatus.Delinquent))
+            return null;
+        if (State.NextPaymentDue is not { } dueDate || State.CurrentBalance.Amount <= 0)
+            return null;
+        if (dueDate.Date >= asOf.Date)
+            return null;
+
+        var paymentNumber = State.PaymentsMade + 1;
+        if (paymentNumber <= State.PaymentsMissed + State.PaymentsMade)
+            return null;
+
+        var entry = State.Schedule.Entries.FirstOrDefault(e => e.PaymentNumber == paymentNumber);
+        if (entry is null)
+            return null;
+
+        return new OverdueInstallment(paymentNumber, dueDate, entry.TotalPayment, Math.Max(0, (asOf - dueDate).Days));
+    }
+
+    /// <summary>Referencia de tasa a consultar si el préstamo admite ajuste (Active y de tasa variable); si no, null.</summary>
+    public string? AdjustableReferenceRateId =>
+        State.Status == ContractStatus.Active && State.RateType == RateType.Variable
+            ? State.ReferenceRateId
+            : null;
+
+    /// <summary>Ajuste de tasa variable que ignora los contratos a los que no aplica.</summary>
+    /// <returns>true si se emitió <see cref="RateAdjusted"/>.</returns>
+    public bool TryAdjustRate(decimal newReferenceRateValue, DateTime adjustedAt)
+    {
+        if (AdjustableReferenceRateId is null)
+            return false;
+
+        var before = _uncommittedEvents.Count;
+        AdjustRate(newReferenceRateValue, adjustedAt);
+        return _uncommittedEvents.Count > before;
+    }
+
+    #endregion
+
+    #region Risk Classification
+
+    /// <summary>
+    /// Clasificación automática de riesgo. Ignora (sin eventos ni excepción) los contratos que no
+    /// están en Active, Delinquent o Default, sin saldo o sin próxima fecha de pago.
+    /// Solo emite <see cref="LoanRiskCategoryChanged"/> si la categoría cambia.
+    /// </summary>
+    /// <returns>true si se emitió un evento de cambio de categoría.</returns>
+    public bool ClassifyRisk(DateTime asOf, RiskClassificationService classifier)
+    {
+        if (State.Status is not (ContractStatus.Active or ContractStatus.Delinquent or ContractStatus.Default))
+            return false;
+        if (State.NextPaymentDue is null || State.CurrentBalance.Amount <= 0)
+            return false;
+
+        var daysOverdue = CalculateDaysOverdue(asOf);
+        var (category, provision) = classifier.Classify(daysOverdue, State.CurrentBalance.Amount);
+
+        if (State.RiskCategory == category)
+            return false;
+
+        EmitRiskCategoryChanged(category, provision, daysOverdue, asOf, isManual: false);
+        return true;
+    }
+
+    /// <summary>
+    /// Reclasificación manual por analista. Solo permite degradar (igual o más riesgosa que la vigente).
+    /// </summary>
+    /// <returns>true si se emitió un evento; false si la categoría pedida es la vigente.</returns>
+    public bool ReclassifyRiskManually(LoanRiskCategory requested, DateTime asOf)
+    {
+        if (State.RiskCategory is { } current &&
+            RiskCategoryTable.Severity(requested) < RiskCategoryTable.Severity(current))
+        {
+            throw new DomainException(
+                $"Cannot improve risk category manually. Current: {current}, Requested: {requested}. " +
+                "Improvement is automatic only.");
+        }
+
+        if (State.RiskCategory == requested)
+            return false;
+
+        var provision = State.CurrentBalance.Amount * RiskCategoryTable.GetProvisionRate(requested);
+        EmitRiskCategoryChanged(requested, provision, CalculateDaysOverdue(asOf), asOf, isManual: true);
+        return true;
+    }
+
+    private int CalculateDaysOverdue(DateTime asOf) =>
+        State.NextPaymentDue is { } due ? Math.Max(0, (asOf - due).Days) : 0;
+
+    private void EmitRiskCategoryChanged(
+        LoanRiskCategory category, decimal provision, int daysOverdue, DateTime classifiedAt, bool isManual)
+    {
+        Apply(new LoanRiskCategoryChanged
+        {
+            AggregateId = Id,
+            PreviousCategory = State.RiskCategory,
+            NewCategory = category,
+            DaysOverdue = daysOverdue,
+            EstimatedProvision = provision,
+            IsManual = isManual,
+            ClassifiedAt = classifiedAt
+        }, isNew: true);
+    }
+
+    #endregion
+
     #region Event Application
 
     private void Apply(IDomainEvent @event, bool isNew)
@@ -458,6 +595,13 @@ public class LoanContractAggregate
                 InterestRate = new InterestRate(e.NewRate, state.RateType, state.Spread, state.ReferenceRateId),
                 Schedule = e.NewSchedule,
                 NextPaymentDue = e.NewSchedule.Entries.FirstOrDefault()?.DueDate,
+                Version = state.Version + 1
+            },
+
+            LoanRiskCategoryChanged e => state with
+            {
+                RiskCategory = e.NewCategory,
+                EstimatedProvision = e.EstimatedProvision,
                 Version = state.Version + 1
             },
 

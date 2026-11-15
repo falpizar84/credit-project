@@ -1,67 +1,80 @@
 using CreditSystem.Domain.Abstractions;
+using CreditSystem.Domain.Abstractions.EventStore;
 using CreditSystem.Domain.Abstractions.Repositories;
-using CreditSystem.Domain.Abstractions.Services;
 using Microsoft.Extensions.Logging;
 
 namespace CreditSystem.Application.Job;
 
+/// <summary>
+/// Ajuste de tasa variable. D-00: enumera los préstamos desde el event store; el aggregate indica si admite
+/// ajuste (y contra qué tasa de referencia) y decide si la tasa efectivamente cambia.
+/// </summary>
 public class RateAdjustmentJob : IRateAdjustmentJob
 {
-    private readonly ILoanQueryService _queryService;
+    private readonly IContractStreamCatalog _catalog;
     private readonly ILoanContractRepository _repository;
     private readonly IReferenceRateRepository _referenceRateRepository;
+    private readonly TimeProvider _time;
     private readonly ILogger<RateAdjustmentJob> _logger;
 
     public RateAdjustmentJob(
-        ILoanQueryService queryService,
+        IContractStreamCatalog catalog,
         ILoanContractRepository repository,
         IReferenceRateRepository referenceRateRepository,
+        TimeProvider time,
         ILogger<RateAdjustmentJob> logger)
     {
-        _queryService = queryService;
+        _catalog = catalog;
         _repository = repository;
         _referenceRateRepository = referenceRateRepository;
+        _time = time;
         _logger = logger;
     }
 
     public async Task ExecuteAsync(CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Starting rate adjustment job at {Time}", DateTime.UtcNow);
-
-        var loans = await _queryService.GetActiveVariableRateLoansAsync(cancellationToken);
-
-        _logger.LogInformation("Found {Count} active variable-rate loans", loans.Count);
+        var asOf = _time.GetUtcNow().UtcDateTime;
+        _logger.LogInformation("Starting rate adjustment job at {Time}", asOf);
 
         var adjusted = 0;
+        var skipped = 0;
         var errors = 0;
 
-        foreach (var loanInfo in loans)
+        await foreach (var loanId in _catalog.EnumerateAsync(
+                           ContractStreamTypes.LoanContract, ct: cancellationToken))
         {
             try
             {
-                var referenceRate = await _referenceRateRepository.GetCurrentAsync(
-                    loanInfo.ReferenceRateId, cancellationToken);
+                var aggregate = await _repository.GetByIdAsync(loanId, cancellationToken);
+                if (aggregate == null)
+                {
+                    _logger.LogWarning("Loan {LoanId} not found in event store — skipping", loanId);
+                    errors++;
+                    continue;
+                }
 
+                var referenceRateId = aggregate.AdjustableReferenceRateId;
+                if (referenceRateId is null)
+                {
+                    skipped++;
+                    continue;
+                }
+
+                var referenceRate = await _referenceRateRepository.GetCurrentAsync(referenceRateId, cancellationToken);
                 if (referenceRate == null)
                 {
                     _logger.LogWarning(
                         "Reference rate '{ReferenceRateId}' not found for loan {LoanId} — skipping",
-                        loanInfo.ReferenceRateId, loanInfo.LoanId);
+                        referenceRateId, loanId);
+                    skipped++;
                     continue;
                 }
 
-                var aggregate = await _repository.GetByIdAsync(loanInfo.LoanId, cancellationToken);
-                if (aggregate == null)
+                var oldRate = aggregate.State.InterestRate.AnnualRate;
+                if (!aggregate.TryAdjustRate(referenceRate.CurrentValue, asOf))
                 {
-                    _logger.LogWarning("Loan {LoanId} not found in event store — skipping", loanInfo.LoanId);
-                    continue;
-                }
-
-                aggregate.AdjustRate(referenceRate.CurrentValue, DateTime.UtcNow);
-
-                if (!aggregate.UncommittedEvents.Any())
-                {
-                    _logger.LogDebug("Loan {LoanId}: rate unchanged (still {Rate}%)", loanInfo.LoanId, loanInfo.CurrentRate);
+                    _logger.LogDebug("Loan {LoanId}: rate unchanged (still {Rate}%)", loanId, oldRate);
+                    skipped++;
                     continue;
                 }
 
@@ -69,23 +82,20 @@ public class RateAdjustmentJob : IRateAdjustmentJob
 
                 _logger.LogInformation(
                     "Loan {LoanId}: rate adjusted from {OldRate}% to {NewRate}% (ref: {RefId} = {RefVal}%)",
-                    loanInfo.LoanId,
-                    loanInfo.CurrentRate,
-                    referenceRate.CurrentValue + loanInfo.Spread,
-                    loanInfo.ReferenceRateId,
-                    referenceRate.CurrentValue);
+                    loanId, oldRate, aggregate.State.InterestRate.AnnualRate,
+                    referenceRateId, referenceRate.CurrentValue);
 
                 adjusted++;
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Error adjusting rate for loan {LoanId}", loanInfo.LoanId);
+                _logger.LogError(ex, "Error adjusting rate for loan {LoanId}", loanId);
                 errors++;
             }
         }
 
         _logger.LogInformation(
-            "Rate adjustment job complete. Adjusted: {Adjusted}, Errors: {Errors}, Total: {Total}",
-            adjusted, errors, loans.Count);
+            "Rate adjustment job complete. Adjusted: {Adjusted}, Skipped: {Skipped}, Errors: {Errors}",
+            adjusted, skipped, errors);
     }
 }

@@ -16,13 +16,16 @@ public class PostgresEventStore : IEventStore
     private readonly IEventSerializer _serializer;
     private readonly IHashGenerator _hashGenerator;
     private readonly ILogger<PostgresEventStore> _logger;
+    private readonly TimeSpan _visibilityWarnAfter;
 
     public PostgresEventStore(
         string connectionString,
         IEventSerializer serializer,
         IHashGenerator hashGenerator,
-        ILogger<PostgresEventStore> logger)
+        ILogger<PostgresEventStore> logger,
+        TimeSpan? visibilityWarnAfter = null)
     {
+        _visibilityWarnAfter = visibilityWarnAfter ?? TimeSpan.FromSeconds(30);
         _connectionString = connectionString;
         _serializer = serializer;
         _hashGenerator = hashGenerator;
@@ -95,6 +98,11 @@ public class PostgresEventStore : IEventStore
 
         try
         {
+            // Asigna el xid ANTES de que nextval() reserve las sequence: así la transacción ya figura como
+            // abierta en pg_current_snapshot() y el despachador no puede leer eventos de sequence mayor
+            // que confirmaron mientras esta aún no tenía xid (cierra la carrera residual de la lectura segura).
+            await connection.ExecuteAsync(new CommandDefinition("SELECT pg_current_xact_id()", transaction: transaction, cancellationToken: ct));
+
             // Verificar/crear stream
             var currentVersion = await GetOrCreateStreamAsync(
                 connection, 
@@ -284,6 +292,13 @@ public class PostgresEventStore : IEventStore
             .AsReadOnly();
     }
 
+    /// <summary>
+    /// Lee eventos por sequence sin saltarse ninguno. Una transacción de sequence menor puede confirmar
+    /// después de una de sequence mayor; para no avanzar el checkpoint sobre ese hueco, solo se entregan
+    /// eventos cuya transacción (xmin) es anterior a <c>pg_snapshot_xmin(pg_current_snapshot())</c>, es decir,
+    /// ya terminó. El lote se corta en el primer evento aún no seguro, para conservar el orden.
+    /// Toda escritura asigna su xid antes de reservar sequence (ver AppendAsync). Limitación: la comparación usa el xid de 32 bits como bigint (válida mientras no haya wraparound).
+    /// </summary>
     public async Task<IEnumerable<StoredEventRecord>> GetEventsSinceSequenceAsync(
         long fromSequence,
         int batchSize,
@@ -291,17 +306,34 @@ public class PostgresEventStore : IEventStore
     {
         const string sql = @"
             SELECT id as Id, stream_id as StreamId, event_type as EventType,
-                   event_data as EventData, sequence as Sequence, stored_at as StoredAt
+                   event_data as EventData, sequence as Sequence, stored_at as StoredAt,
+                   (xmin::text::bigint < pg_snapshot_xmin(pg_current_snapshot())::text::bigint) as IsSafe
             FROM stored_events
             WHERE sequence > @FromSequence
             ORDER BY sequence ASC
             LIMIT @BatchSize";
 
         await using var connection = new NpgsqlConnection(_connectionString);
-        var rows = await connection.QueryAsync<StoredEventRow>(sql, new { FromSequence = fromSequence, BatchSize = batchSize });
+        var rows = (await connection.QueryAsync<StoredEventRow>(sql, new { FromSequence = fromSequence, BatchSize = batchSize })).ToList();
 
-        return rows.Select(r => new StoredEventRecord(r.Id, r.StreamId, r.EventType, r.EventData, r.Sequence, r.StoredAt));
+        var blockedAt = rows.FindIndex(r => !r.IsSafe);
+        if (blockedAt < 0)
+            return rows.Select(ToRecord).ToList();
+
+        var blocked = rows[blockedAt];
+        var age = DateTime.UtcNow - DateTime.SpecifyKind(blocked.StoredAt, DateTimeKind.Utc);
+        if (age > _visibilityWarnAfter)
+        {
+            _logger.LogWarning(
+                "Event seq {Sequence} lleva {Age:F0}s sin ser visible: una transacción abierta bloquea la lectura segura del log",
+                blocked.Sequence, age.TotalSeconds);
+        }
+
+        return rows.Take(blockedAt).Select(ToRecord).ToList();
     }
+
+    private static StoredEventRecord ToRecord(StoredEventRow r) =>
+        new(r.Id, r.StreamId, r.EventType, r.EventData, r.Sequence, r.StoredAt);
 
     #endregion
 

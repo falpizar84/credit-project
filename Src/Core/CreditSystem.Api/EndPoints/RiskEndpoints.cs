@@ -1,8 +1,10 @@
+using CreditSystem.Application.Commands.ReclassifyLoanRisk;
 using CreditSystem.Domain.Abstractions.Repositories;
 using CreditSystem.Domain.Abstractions.Services;
 using CreditSystem.Domain.Enums;
 using CreditSystem.Domain.Models;
 using Dapper;
+using MediatR;
 using Npgsql;
 
 namespace CreditSystem.Api.EndPoints;
@@ -113,29 +115,23 @@ public static class RiskEndpoints
         Guid loanId,
         HttpContext httpContext,
         ManualReclassifyRequest request,
-        ILoanQueryService queryService,
-        IRiskClassificationRepository riskRepository,
+        IMediator mediator,
         IAuditLogRepository auditLogRepository,
         CancellationToken ct)
     {
         if (!Enum.TryParse<LoanRiskCategory>(request.Category, ignoreCase: true, out var newCategory))
             return Results.BadRequest($"Invalid risk category '{request.Category}'. Valid values: A1, A2, B1, B2, C1, C2, D, E");
 
-        var loan = await queryService.GetLoanSummaryAsync(loanId, ct);
-        if (loan == null)
-            return Results.NotFound($"Loan {loanId} not found");
+        var result = await mediator.Send(
+            new ReclassifyLoanRiskCommand { LoanId = loanId, Category = newCategory }, ct);
 
-        // Validate degradation-only rule
-        if (loan.RiskCategory != null &&
-            Enum.TryParse<LoanRiskCategory>(loan.RiskCategory, out var currentCategory) &&
-            Domain.Services.RiskCategoryTable.Severity(newCategory) < Domain.Services.RiskCategoryTable.Severity(currentCategory))
+        switch (result.Outcome)
         {
-            return Results.UnprocessableEntity(
-                $"Cannot improve risk category manually. Current: {loan.RiskCategory}, Requested: {request.Category}. Improvement is automatic only.");
+            case ReclassifyLoanRiskOutcome.NotFound:
+                return Results.NotFound(result.Message);
+            case ReclassifyLoanRiskOutcome.ImprovementNotAllowed:
+                return Results.UnprocessableEntity(result.Message);
         }
-
-        var provision = loan.CurrentBalance * Domain.Services.RiskCategoryTable.GetProvisionRate(newCategory);
-        await riskRepository.UpdateRiskCategoryAsync(loanId, newCategory.ToString(), provision, ct);
 
         var userId = httpContext.Request.Headers.TryGetValue("X-User-Id", out var uid) ? uid.ToString() : null;
         await auditLogRepository.LogAsync(new AuditEntry

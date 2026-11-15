@@ -1,3 +1,6 @@
+using CreditSystem.Domain.Aggregates.LoanContract;
+using CreditSystem.Tests.Application.Jobs;
+using CreditSystem.Domain.Abstractions.EventStore;
 using CreditSystem.Application.Commands.CreateContract;
 using CreditSystem.Domain.Abstractions;
 using CreditSystem.Domain.Abstractions.Repositories;
@@ -21,7 +24,7 @@ public class CreateContractCommandHandlerTests
     private readonly ICooperativeMemberRepository _memberRepo = Substitute.For<ICooperativeMemberRepository>();
     private readonly ICreditProductRepository _productRepo = Substitute.For<ICreditProductRepository>();
     private readonly ILoanGuaranteeRepository _guaranteeRepo = Substitute.For<ILoanGuaranteeRepository>();
-    private readonly ILoanQueryService _queryService = Substitute.For<ILoanQueryService>();
+    private readonly IContractStreamCatalog _catalog = Substitute.For<IContractStreamCatalog>();
     private readonly IAmortizationCalculatorFactory _calcFactory = Substitute.For<IAmortizationCalculatorFactory>();
     private readonly IReferenceRateRepository _referenceRateRepo = Substitute.For<IReferenceRateRepository>();
     private readonly IUnderwritingPolicyRepository _policyRepo = Substitute.For<IUnderwritingPolicyRepository>();
@@ -42,10 +45,10 @@ public class CreateContractCommandHandlerTests
             requiresCollateral: false,
             status: ProductStatus.Active);
 
-    private CreateContractCommandHandler BuildHandler()
+    private CreateContractCommandHandler BuildHandler(params IContractRule[] rules)
     {
         // Use an engine with no rules so every contract is approved with just the base rate
-        var engine = new ContractEngine([]);
+        var engine = new ContractEngine(rules);
 
         var calculator = Substitute.For<IAmortizationCalculator>();
         calculator.Calculate(Arg.Any<Money>(), Arg.Any<InterestRate>(), Arg.Any<int>(), Arg.Any<DateTime>())
@@ -60,7 +63,7 @@ public class CreateContractCommandHandlerTests
             _memberRepo,
             _productRepo,
             _guaranteeRepo,
-            _queryService,
+            _catalog,
             engine,
             _policyRepo,
             _calcFactory,
@@ -127,8 +130,8 @@ public class CreateContractCommandHandlerTests
             .Returns(product);
         _memberRepo.GetByExternalIdAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .Returns((CreditSystem.Domain.Aggregates.CooperativeMember.CooperativeMemberAggregate?)null);
-        _queryService.HasActiveLoansAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>())
-            .Returns(false);
+        _catalog.GetLoanStreamIdsByCustomerAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>())
+            .Returns(Array.Empty<Guid>());
         _loanRepo.SaveAsync(Arg.Any<CreditSystem.Domain.Aggregates.LoanContract.LoanContractAggregate>(), Arg.Any<CancellationToken>())
             .Returns(Task.CompletedTask);
 
@@ -165,8 +168,8 @@ public class CreateContractCommandHandlerTests
             .Returns(product);
         _memberRepo.GetByExternalIdAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .Returns((CreditSystem.Domain.Aggregates.CooperativeMember.CooperativeMemberAggregate?)null);
-        _queryService.HasActiveLoansAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>())
-            .Returns(false);
+        _catalog.GetLoanStreamIdsByCustomerAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>())
+            .Returns(Array.Empty<Guid>());
         _loanRepo.SaveAsync(Arg.Any<CreditSystem.Domain.Aggregates.LoanContract.LoanContractAggregate>(), Arg.Any<CancellationToken>())
             .Returns(Task.CompletedTask);
 
@@ -190,8 +193,8 @@ public class CreateContractCommandHandlerTests
             .Returns(product);
         _memberRepo.GetByExternalIdAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .Returns((CreditSystem.Domain.Aggregates.CooperativeMember.CooperativeMemberAggregate?)null);
-        _queryService.HasActiveLoansAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>())
-            .Returns(false);
+        _catalog.GetLoanStreamIdsByCustomerAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>())
+            .Returns(Array.Empty<Guid>());
         _loanRepo.SaveAsync(Arg.Any<CreditSystem.Domain.Aggregates.LoanContract.LoanContractAggregate>(), Arg.Any<CancellationToken>())
             .Returns(Task.CompletedTask);
         _guaranteeRepo.InsertAsync(Arg.Any<CreditSystem.Domain.Entities.LoanGuarantee>(), Arg.Any<CancellationToken>())
@@ -218,5 +221,71 @@ public class CreateContractCommandHandlerTests
         result.Success.Should().BeTrue();
         // Two guarantees → InsertAsync called twice
         await _guaranteeRepo.Received(2).InsertAsync(Arg.Any<CreditSystem.Domain.Entities.LoanGuarantee>(), Arg.Any<CancellationToken>());
+    }
+
+    // ── D-00: la regla de préstamos activos se decide desde los eventos del cliente ──
+
+    private sealed class CapturingRule : IContractRule
+    {
+        public bool? HasActiveLoans { get; private set; }
+        public string RuleName => "Capture";
+        public int Priority => 1;
+        public Task<RuleEvaluationResult> EvaluateAsync(ContractEvaluationContext context, CancellationToken ct = default)
+        {
+            HasActiveLoans = context.HasActiveLoans;
+            return Task.FromResult(RuleEvaluationResult.Pass(RuleName, "ok"));
+        }
+    }
+
+    private async Task<bool?> RunWithExistingLoansAsync(params LoanContractAggregate[] existing)
+    {
+        var product = ActiveProduct();
+        _customerRepo.GetByExternalIdAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>()).Returns(SampleCustomer);
+        _productRepo.GetByIdAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>()).Returns(product);
+        _memberRepo.GetByExternalIdAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>())
+            .Returns((CreditSystem.Domain.Aggregates.CooperativeMember.CooperativeMemberAggregate?)null);
+        _loanRepo.SaveAsync(Arg.Any<LoanContractAggregate>(), Arg.Any<CancellationToken>()).Returns(Task.CompletedTask);
+
+        var ids = existing.Select(_ => Guid.NewGuid()).ToList();
+        _catalog.GetLoanStreamIdsByCustomerAsync(SampleCustomer.Id, Arg.Any<CancellationToken>()).Returns(ids);
+        for (var i = 0; i < ids.Count; i++)
+            _loanRepo.GetByIdAsync(ids[i], Arg.Any<CancellationToken>()).Returns(existing[i]);
+
+        var capture = new CapturingRule();
+        var result = await BuildHandler(capture).Handle(ValidCommand(product.Id), CancellationToken.None);
+        result.Success.Should().BeTrue();
+        return capture.HasActiveLoans;
+    }
+
+    [Fact]
+    public async Task Handle_CustomerWithActiveLoanInEvents_HasActiveLoansIsTrue()
+    {
+        var active = JobTestSupport.ActiveLoan();
+        (await RunWithExistingLoansAsync(active)).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Handle_CustomerWithDelinquentLoanInEvents_HasActiveLoansIsTrue()
+    {
+        var loan = JobTestSupport.ActiveLoan();
+        loan.RecordMissedPayment(1, DateTime.UtcNow.AddDays(-10), Money.Zero(loan.State.Principal.Currency));
+        loan.State.Status.Should().Be(ContractStatus.Delinquent);
+        (await RunWithExistingLoansAsync(loan)).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Handle_CustomerWithOnlyNonActiveLoans_HasActiveLoansIsFalse()
+    {
+        var approved = LoanContractAggregate.Create(
+            Guid.NewGuid(), new Money(10_000m, "USD"), new InterestRate(12m, RateType.Fixed, 0m, null), 12,
+            AmortizationMethod.French, new FrenchAmortizationCalculator(), new Dictionary<string, object>());
+        approved.State.Status.Should().Be(ContractStatus.Approved);
+        (await RunWithExistingLoansAsync(approved)).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Handle_CustomerWithoutLoans_HasActiveLoansIsFalse_AndNoProjectionIsConsulted()
+    {
+        (await RunWithExistingLoansAsync()).Should().BeFalse();
     }
 }

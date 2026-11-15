@@ -55,7 +55,8 @@ public static class DependencyInjection
                 configuration.GetConnectionString("CreditDb")!, //EventStore
                 sp.GetRequiredService<IEventSerializer>(),
                 sp.GetRequiredService<IHashGenerator>(),
-                sp.GetRequiredService<ILogger<PostgresEventStore>>()));
+                sp.GetRequiredService<ILogger<PostgresEventStore>>(),
+                TimeSpan.FromSeconds(sp.GetRequiredService<IOptions<ProjectionDispatcherOptions>>().Value.VisibilityWarnAfterSeconds)));
         services.AddScoped<ILoanContractRepository, LoanContractRepository>();
         
         
@@ -124,10 +125,7 @@ public static class DependencyInjection
             new UnderwritingPolicyRepository(connectionString));
 
         services.AddScoped<ILoanQueryService>(sp =>
-            new LoanQueryService(
-                connectionString,
-                sp.GetRequiredService<IOptions<LateFeeConfiguration>>(),
-                sp.GetRequiredService<IUnderwritingPolicyRepository>()));
+            new LoanQueryService(connectionString));
 
         services.AddScoped<ICreditProductRepository>(sp =>
             new CreditProductRepository(connectionString));
@@ -135,8 +133,8 @@ public static class DependencyInjection
         services.AddScoped<ILoanGuaranteeRepository>(sp =>
             new LoanGuaranteeRepository(connectionString));
 
-        services.AddScoped<IRiskClassificationRepository>(sp =>
-            new RiskClassificationRepository(connectionString));
+        services.AddScoped<IContractStreamCatalog>(sp =>
+            new PostgresContractStreamCatalog(connectionString));
 
         services.AddScoped<IIdempotencyRepository>(sp =>
             new IdempotencyRepository(connectionString));

@@ -12,4 +12,7 @@ public class StoredEventRow
     public string EventData { get; set; } = null!;
     public long Sequence { get; set; }
     public DateTime StoredAt { get; set; }
+
+    /// <summary>La transacción que escribió la fila ya terminó (xmin &lt; pg_snapshot_xmin).</summary>
+    public bool IsSafe { get; set; } = true;
 }

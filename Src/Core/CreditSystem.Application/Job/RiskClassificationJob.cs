@@ -1,73 +1,81 @@
-using CreditSystem.Domain.Abstractions.Repositories;
-using CreditSystem.Domain.Abstractions.Services;
-using CreditSystem.Domain.Models;
+using CreditSystem.Domain.Abstractions;
+using CreditSystem.Domain.Abstractions.EventStore;
 using CreditSystem.Domain.Services;
 using Microsoft.Extensions.Logging;
 
 namespace CreditSystem.Application.Job;
 
+/// <summary>
+/// Clasificación diaria de riesgo (SUGEF 1-05). D-00: enumera los préstamos desde el event store y es cada
+/// aggregate quien decide si le aplica y si la categoría cambia; el read model se actualiza solo por proyección.
+/// </summary>
 public class RiskClassificationJob : IRiskClassificationJob
 {
-    private readonly ILoanQueryService _queryService;
-    private readonly IRiskClassificationRepository _riskRepository;
+    private readonly IContractStreamCatalog _catalog;
+    private readonly ILoanContractRepository _repository;
     private readonly RiskClassificationService _classifier;
+    private readonly TimeProvider _time;
     private readonly ILogger<RiskClassificationJob> _logger;
 
     public RiskClassificationJob(
-        ILoanQueryService queryService,
-        IRiskClassificationRepository riskRepository,
+        IContractStreamCatalog catalog,
+        ILoanContractRepository repository,
         RiskClassificationService classifier,
+        TimeProvider time,
         ILogger<RiskClassificationJob> logger)
     {
-        _queryService = queryService;
-        _riskRepository = riskRepository;
+        _catalog = catalog;
+        _repository = repository;
         _classifier = classifier;
+        _time = time;
         _logger = logger;
     }
 
     public async Task ExecuteAsync(CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Starting risk classification job at {Time}", DateTime.UtcNow);
-
-        var loans = await _queryService.GetLoansForRiskClassificationAsync(cancellationToken);
-
-        _logger.LogInformation("Classifying {Count} loans", loans.Count);
+        var asOf = _time.GetUtcNow().UtcDateTime;
+        _logger.LogInformation("Starting risk classification job at {Time}", asOf);
 
         var changed = 0;
+        var skipped = 0;
         var errors = 0;
 
-        foreach (var loan in loans)
+        await foreach (var loanId in _catalog.EnumerateAsync(
+                           ContractStreamTypes.LoanContract, ct: cancellationToken))
         {
             try
             {
-                var (category, provision) = _classifier.Classify(loan.DaysOverdue, loan.CurrentBalance);
-                var categoryName = category.ToString();
-
-                if (categoryName == loan.CurrentRiskCategory)
+                var aggregate = await _repository.GetByIdAsync(loanId, cancellationToken);
+                if (aggregate == null)
+                {
+                    _logger.LogWarning("Loan {LoanId} not found for risk classification", loanId);
+                    errors++;
                     continue;
+                }
 
-                await _riskRepository.UpdateRiskCategoryAsync(
-                    loan.LoanId, categoryName, provision, cancellationToken);
+                if (!aggregate.ClassifyRisk(asOf, _classifier))
+                {
+                    skipped++;
+                    continue;
+                }
 
-                var previousCategory = Enum.TryParse<Domain.Enums.LoanRiskCategory>(
-                    loan.CurrentRiskCategory, out var prev) ? prev : (Domain.Enums.LoanRiskCategory?)null;
+                await _repository.SaveAsync(aggregate, cancellationToken);
 
                 _logger.LogInformation(
-                    "Loan {LoanId} reclassified: {Previous} → {New} (days overdue: {Days}, provision: {Provision:N2})",
-                    loan.LoanId, loan.CurrentRiskCategory ?? "none", categoryName,
-                    loan.DaysOverdue, provision);
+                    "Loan {LoanId} reclassified to {Category} (provision: {Provision:N2})",
+                    loanId, aggregate.State.RiskCategory, aggregate.State.EstimatedProvision);
 
                 changed++;
             }
             catch (Exception ex)
             {
                 errors++;
-                _logger.LogError(ex, "Failed to classify loan {LoanId}", loan.LoanId);
+                _logger.LogError(ex, "Failed to classify loan {LoanId}", loanId);
             }
         }
 
         _logger.LogInformation(
-            "Risk classification job completed. Changed: {Changed}, Errors: {Errors}",
-            changed, errors);
+            "Risk classification job completed. Changed: {Changed}, Skipped: {Skipped}, Errors: {Errors}",
+            changed, skipped, errors);
     }
 }

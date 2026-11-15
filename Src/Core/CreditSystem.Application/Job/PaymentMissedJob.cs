@@ -1,10 +1,10 @@
 using CreditSystem.Application.Configuration;
 using CreditSystem.Domain.Abstractions;
+using CreditSystem.Domain.Abstractions.EventStore;
 using CreditSystem.Domain.Abstractions.Repositories;
-using CreditSystem.Domain.Abstractions.Services;
+using CreditSystem.Domain.Aggregates.LoanContract;
 using CreditSystem.Domain.Exceptions;
 using CreditSystem.Domain.Models;
-using CreditSystem.Domain.Models.ReadModels;
 using CreditSystem.Domain.ValueObjects;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -13,20 +13,23 @@ namespace CreditSystem.Application.Job;
 
 public class PaymentMissedJob : IPaymentMissedJob
 {
-    private readonly ILoanQueryService _queryService;
+    private readonly IContractStreamCatalog _catalog;
     private readonly ILoanContractRepository _repository;
     private readonly ILogger<PaymentMissedJob> _logger;
     private readonly LateFeeConfiguration _lateFeeConfig;
     private readonly IUnderwritingPolicyRepository _policyRepository;
+    private readonly TimeProvider _time;
 
     public PaymentMissedJob(
-        ILoanQueryService queryService,
+        IContractStreamCatalog catalog,
         ILoanContractRepository repository,
         IOptions<LateFeeConfiguration> lateFeeConfig,
         ILogger<PaymentMissedJob> logger,
-        IUnderwritingPolicyRepository policyRepository)
+        IUnderwritingPolicyRepository policyRepository,
+        TimeProvider time)
     {
-        _queryService = queryService;
+        _catalog = catalog;
+        _time = time;
         _repository = repository;
         _lateFeeConfig = lateFeeConfig.Value;
         _logger = logger;
@@ -35,73 +38,82 @@ public class PaymentMissedJob : IPaymentMissedJob
 
     public async Task ExecuteAsync(CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Starting payment missed detection job at {Time}", DateTime.UtcNow);
+        var asOf = _time.GetUtcNow().UtcDateTime;
+        _logger.LogInformation("Starting payment missed detection job at {Time}", asOf);
 
         var policy = await _policyRepository.GetActiveAsync(cancellationToken);
-        var overdueLoans = await _queryService.GetLoansWithOverduePaymentsAsync(cancellationToken);
 
-        _logger.LogInformation("Found {Count} loans with overdue payments", overdueLoans.Count);
+        var recorded = 0;
+        var skipped = 0;
+        var errors = 0;
 
-        var successCount = 0;
-        var errorCount = 0;
-
-        foreach (var loan in overdueLoans)
+        // D-00: los préstamos se enumeran desde el event store; la cuota vencida la determina el aggregate.
+        await foreach (var loanId in _catalog.EnumerateAsync(
+                           ContractStreamTypes.LoanContract, ct: cancellationToken))
         {
             try
             {
-                await ProcessOverduePaymentAsync(loan, policy, cancellationToken);
-                successCount++;
+                if (await ProcessLoanAsync(loanId, policy, asOf, cancellationToken))
+                    recorded++;
+                else
+                    skipped++;
             }
             catch (Exception ex)
             {
-                errorCount++;
-                _logger.LogError(ex, "Failed to process overdue payment for loan {LoanId}", loan.LoanId);
+                errors++;
+                _logger.LogError(ex, "Failed to process overdue payment for loan {LoanId}", loanId);
             }
         }
 
         _logger.LogInformation(
-            "Payment missed job completed. Success: {Success}, Errors: {Errors}",
-            successCount, errorCount);
+            "Payment missed job completed. Recorded: {Recorded}, Skipped: {Skipped}, Errors: {Errors}",
+            recorded, skipped, errors);
     }
 
-    private async Task ProcessOverduePaymentAsync(
-        OverdueLoanInfo loan,
+    private async Task<bool> ProcessLoanAsync(
+        Guid loanId,
         UnderwritingPolicy policy,
+        DateTime asOf,
         CancellationToken cancellationToken)
     {
-        var aggregate = await _repository.GetByIdAsync(loan.LoanId, cancellationToken);
+        var aggregate = await _repository.GetByIdAsync(loanId, cancellationToken);
 
         if (aggregate == null)
         {
-            _logger.LogWarning("Loan {LoanId} not found for overdue processing", loan.LoanId);
-            return;
+            _logger.LogWarning("Loan {LoanId} not found for overdue processing", loanId);
+            return false;
         }
 
+        var overdue = aggregate.GetOverdueInstallment(asOf);
+        if (overdue is null)
+            return false;
+
         // Grace period guard: skip if not yet past the grace window
-        if (loan.DaysOverdue <= policy.GracePeriodDays)
+        if (overdue.DaysOverdue <= policy.GracePeriodDays)
         {
             _logger.LogDebug(
                 "Loan {LoanId} is within grace period ({DaysOverdue} days overdue, grace = {Grace}). Skipping.",
-                loan.LoanId, loan.DaysOverdue, policy.GracePeriodDays);
-            return;
+                loanId, overdue.DaysOverdue, policy.GracePeriodDays);
+            return false;
         }
 
-        var lateFee = CalculateLateFee(loan);
+        var currency = overdue.AmountDue.Currency;
+        var lateFee = CalculateLateFee(overdue);
 
         // Penalty interest: principal × (penaltyRate/100/365) × daysOverdue
-        var penaltyInterest = Money.Zero(loan.Currency);
+        var penaltyInterest = Money.Zero(currency);
         if (policy.PenaltyRate > 0)
         {
             var overduePrincipal = aggregate.State.CurrentBalance.Amount;
-            var penaltyAmount = overduePrincipal * (policy.PenaltyRate / 100m / 365m) * loan.DaysOverdue;
-            penaltyInterest = new Money(penaltyAmount, loan.Currency);
+            var penaltyAmount = overduePrincipal * (policy.PenaltyRate / 100m / 365m) * overdue.DaysOverdue;
+            penaltyInterest = new Money(penaltyAmount, currency);
         }
 
         try
         {
             aggregate.RecordMissedPayment(
-                loan.PaymentNumber,
-                loan.DueDate,
+                overdue.PaymentNumber,
+                overdue.DueDate,
                 lateFee,
                 policy.AutoDefaultThresholdDays,
                 penaltyInterest);
@@ -110,25 +122,27 @@ public class PaymentMissedJob : IPaymentMissedJob
         {
             _logger.LogWarning(
                 "Cannot record missed payment for loan {LoanId}: {Error}",
-                loan.LoanId, ex.Message);
-            return;
+                loanId, ex.Message);
+            return false;
         }
 
         await _repository.SaveAsync(aggregate, cancellationToken);
 
         _logger.LogInformation(
             "Recorded missed payment #{PaymentNumber} for loan {LoanId}. Days overdue: {DaysOverdue}, Late fee: {LateFee}, Penalty interest: {PenaltyInterest}",
-            loan.PaymentNumber,
-            loan.LoanId,
-            loan.DaysOverdue,
+            overdue.PaymentNumber,
+            loanId,
+            overdue.DaysOverdue,
             lateFee.Amount,
             penaltyInterest.Amount);
+
+        return true;
     }
 
-    private Money CalculateLateFee(OverdueLoanInfo loan)
+    private Money CalculateLateFee(OverdueInstallment loan)
     {
         // Option 1: percentage of payment
-        var percentageFee = loan.AmountDue * (_lateFeeConfig.PercentageOfPayment / 100);
+        var percentageFee = loan.AmountDue.Amount * (_lateFeeConfig.PercentageOfPayment / 100);
 
         // Option 2: fixed amount
         var fixedFee = _lateFeeConfig.FixedAmount;
@@ -143,6 +157,6 @@ public class PaymentMissedJob : IPaymentMissedJob
         // Apply maximum cap
         var cappedFee = Math.Min(totalFee, _lateFeeConfig.MaximumFee);
 
-        return new Money(cappedFee, loan.Currency);
+        return new Money(cappedFee, loan.AmountDue.Currency);
     }
 }

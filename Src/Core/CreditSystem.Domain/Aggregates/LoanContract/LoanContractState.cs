@@ -33,9 +33,16 @@ public record LoanContractState
     public DateTime? LastInterestAccrualDate { get; init; }
     public AmortizationMethod AmortizationMethod { get; init; }
 
+    // Nulos en snapshots anteriores a la clasificación de riesgo como evento; los eventos posteriores los completan.
+    public LoanRiskCategory? RiskCategory { get; init; }
+    public decimal? EstimatedProvision { get; init; }
+
     public Money TotalOwed => CurrentBalance + AccruedInterest + AccruedPenaltyInterest + TotalFees;
     public bool IsDelinquent => PaymentsMissed > 0;
     public bool IsActive => Status == ContractStatus.Active;
+
+    /// <summary>El préstamo cuenta contra la regla de préstamos activos del cliente (vigente o en mora).</summary>
+    public bool CountsAsActiveLoan => Status is ContractStatus.Active or ContractStatus.Delinquent;
 
     public static LoanContractState Initial => new()
     {

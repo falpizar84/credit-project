@@ -10,9 +10,6 @@ public interface ILoanQueryService
     Task<IReadOnlyList<PaymentHistoryReadModel>> GetPaymentHistoryAsync(Guid loanId, CancellationToken ct = default);
     Task<LoanPortfolioReadModel?> GetPortfolioSummaryAsync(CancellationToken ct = default);
     Task<IReadOnlyList<UpcomingPaymentReadModel>> GetUpcomingPaymentsAsync(DateTime fromDate, DateTime toDate, CancellationToken ct = default);
-    Task<bool> HasActiveLoansAsync(Guid customerId, CancellationToken ct = default);
-    Task<IReadOnlyList<ActiveLoanForAccrual>> GetActiveLoansForAccrualAsync(CancellationToken ct = default);
-    Task<IReadOnlyList<OverdueLoanInfo>> GetLoansWithOverduePaymentsAsync(CancellationToken ct = default);
     
     Task<IReadOnlyList<DefaultedLoanReadModel>> GetDefaultedLoansAsync(
         DateTime? fromDate = null,
@@ -25,9 +22,7 @@ public interface ILoanQueryService
         bool? earlyPayoffOnly = null,
         CancellationToken ct = default);
 
-    Task<IReadOnlyList<LoanRiskInfo>> GetLoansForRiskClassificationAsync(CancellationToken ct = default);
 
-    Task<IReadOnlyList<VariableRateLoanInfo>> GetActiveVariableRateLoansAsync(CancellationToken ct = default);
 
     Task<IReadOnlyList<PendingDisbursementReadModel>> GetPendingDisbursementsAsync(CancellationToken ct = default);
 }

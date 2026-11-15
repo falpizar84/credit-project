@@ -6,6 +6,7 @@ using FluentValidation;
 using MediatR;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace CreditSystem.Application;
 
@@ -36,6 +37,7 @@ public static class DependencyInjection
 
     private static IServiceCollection AddJobsConfiguration(this IServiceCollection services)
     {
+        services.TryAddSingleton(TimeProvider.System);
         services.AddScoped<IInterestAccrualJob, InterestAccrualJob>();
         services.AddScoped<IPaymentMissedJob, PaymentMissedJob>();
         

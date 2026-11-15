@@ -1,6 +1,6 @@
 using CreditSystem.Domain.Abstractions;
+using CreditSystem.Domain.Abstractions.EventStore;
 using CreditSystem.Domain.Abstractions.Repositories;
-using CreditSystem.Domain.Abstractions.Services;
 using CreditSystem.Domain.Aggregates.LoanContract;
 using CreditSystem.Domain.Entities;
 using CreditSystem.Domain.Enums;
@@ -20,7 +20,7 @@ public class CreateContractCommandHandler : IRequestHandler<CreateContractComman
     private readonly ICooperativeMemberRepository _memberRepository;
     private readonly ICreditProductRepository _productRepository;
     private readonly ILoanGuaranteeRepository _guaranteeRepository;
-    private readonly ILoanQueryService _queryService;
+    private readonly IContractStreamCatalog _streamCatalog;
     private readonly ContractEngine _contractEngine;
     private readonly IUnderwritingPolicyRepository _policyRepository;
     private readonly IAmortizationCalculatorFactory _calculatorFactory;
@@ -33,7 +33,7 @@ public class CreateContractCommandHandler : IRequestHandler<CreateContractComman
         ICooperativeMemberRepository memberRepository,
         ICreditProductRepository productRepository,
         ILoanGuaranteeRepository guaranteeRepository,
-        ILoanQueryService queryService,
+        IContractStreamCatalog streamCatalog,
         ContractEngine contractEngine,
         IUnderwritingPolicyRepository policyRepository,
         IAmortizationCalculatorFactory calculatorFactory,
@@ -45,7 +45,7 @@ public class CreateContractCommandHandler : IRequestHandler<CreateContractComman
         _memberRepository = memberRepository;
         _productRepository = productRepository;
         _guaranteeRepository = guaranteeRepository;
-        _queryService = queryService;
+        _streamCatalog = streamCatalog;
         _contractEngine = contractEngine;
         _policyRepository = policyRepository;
         _calculatorFactory = calculatorFactory;
@@ -101,7 +101,17 @@ public class CreateContractCommandHandler : IRequestHandler<CreateContractComman
             return CreateContractResponse.Failed("Applicant is not a registered cooperative member");
         }
 
-        var hasActiveLoans = await _queryService.HasActiveLoansAsync(customer.Id, cancellationToken);
+        // D-00: el estado de cada préstamo se rehidrata desde sus eventos; ninguna proyección decide.
+        var hasActiveLoans = false;
+        foreach (var streamId in await _streamCatalog.GetLoanStreamIdsByCustomerAsync(customer.Id, cancellationToken))
+        {
+            var existing = await _repository.GetByIdAsync(streamId, cancellationToken);
+            if (existing?.State.CountsAsActiveLoan == true)
+            {
+                hasActiveLoans = true;
+                break;
+            }
+        }
 
         // Calcular colateral efectivo desde garantías provistas
         Money? effectiveCollateral = null;

@@ -37,6 +37,7 @@ public class RevolvingCreditSummaryProjector : IProjection
             RevolvingPaymentApplied e => HandlePaymentApplied(e, ct),
             RevolvingInterestAccrued e => HandleInterestAccrued(e, ct),
             StatementGenerated e => HandleStatementGenerated(e, ct),
+            RevolvingStatementSettled e => HandleStatementSettled(e, ct),
             CreditLineFrozen e => HandleCreditLineFrozen(e, ct),
             CreditLineUnfrozen e => HandleCreditLineUnfrozen(e, ct),
             CreditLimitChanged e => HandleCreditLimitChanged(e, ct),
@@ -210,8 +211,6 @@ public class RevolvingCreditSummaryProjector : IProjection
 
         await _store.UpsertAsync("rm_revolving_transactions", transaction, "id", ct);
 
-        // Verificar si hay estado de cuenta pendiente y marcarlo como pagado
-        await TryMarkStatementAsPaid(e.AggregateId, e.TotalAmount.Amount, ct);
 
         _logger.LogDebug("Projected RevolvingPaymentApplied for {CreditLineId}: {Amount}", 
             e.AggregateId, e.TotalAmount.Amount);
@@ -392,23 +391,16 @@ public class RevolvingCreditSummaryProjector : IProjection
         _logger.LogDebug("Projected CreditLineClosed for {CreditLineId}", e.AggregateId);
     }
 
-    private async Task TryMarkStatementAsPaid(Guid creditLineId, decimal paymentAmount, CancellationToken ct)
+    // El proyector solo refleja el evento: la regla de "estado de cuenta cumplido" vive en el aggregate.
+    private async Task HandleStatementSettled(RevolvingStatementSettled e, CancellationToken ct)
     {
         const string sql = @"
-            UPDATE rm_revolving_statements 
+            UPDATE rm_revolving_statements
             SET is_paid = TRUE,
-                paid_at = @Now
-            WHERE credit_line_id = @CreditLineId
-            AND is_paid = FALSE
-            AND minimum_payment <= @PaymentAmount
-            AND due_date >= @Now";
+                paid_at = @SettledAt
+            WHERE statement_id = @StatementId";
 
-        await _store.ExecuteAsync(sql, new
-        {
-            CreditLineId = creditLineId,
-            PaymentAmount = paymentAmount,
-            Now = DateTime.UtcNow
-        }, ct);
+        await _store.ExecuteAsync(sql, new { e.StatementId, e.SettledAt }, ct);
     }
 
     private DateTime CalculateNextStatementDate(DateTime fromDate)

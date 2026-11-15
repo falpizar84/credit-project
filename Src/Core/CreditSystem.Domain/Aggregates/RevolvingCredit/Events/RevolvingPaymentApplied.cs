@@ -14,4 +14,7 @@ public record RevolvingPaymentApplied : DomainEvent
     public Money NewBalance { get; init; } = null!;
     public Money AvailableCredit { get; init; } = null!;
     public PaymentMethod Method { get; init; }
+
+    /// <summary>Fecha de negocio del pago. Nula en eventos anteriores a este campo; entonces rige <c>OccurredAt</c>.</summary>
+    public DateTime? PaidAt { get; init; }
 }

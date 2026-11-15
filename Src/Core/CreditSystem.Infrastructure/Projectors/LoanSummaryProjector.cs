@@ -65,6 +65,9 @@ public class LoanSummaryProjector : IProjection
             case DisbursementFailed e:
                 await HandleDisbursementFailed(e, ct);
                 break;
+            case LoanRiskCategoryChanged e:
+                await HandleLoanRiskCategoryChanged(e, ct);
+                break;
         }
     }
 
@@ -267,6 +270,30 @@ public class LoanSummaryProjector : IProjection
         }, ct);
 
         _logger.LogDebug("Projected ContractRestructured for loan {LoanId}", e.AggregateId);
+    }
+
+    private async Task HandleLoanRiskCategoryChanged(LoanRiskCategoryChanged e, CancellationToken ct)
+    {
+        // Valores absolutos tomados del evento: reprocesar el mismo evento deja el mismo resultado.
+        const string sql = @"
+        UPDATE rm_loan_summaries
+        SET risk_category       = @Category,
+            estimated_provision = @Provision,
+            version             = @Version,
+            updated_at          = @Now
+        WHERE loan_id = @LoanId";
+
+        await _store.ExecuteAsync(sql, new
+        {
+            LoanId = e.AggregateId,
+            Category = e.NewCategory.ToString(),
+            Provision = e.EstimatedProvision,
+            Version = e.Version,
+            Now = DateTime.UtcNow
+        }, ct);
+
+        _logger.LogDebug("Projected LoanRiskCategoryChanged for loan {LoanId}: {Previous} → {New}",
+            e.AggregateId, e.PreviousCategory?.ToString() ?? "none", e.NewCategory);
     }
 
     private async Task HandleRateAdjusted(RateAdjusted e, CancellationToken ct)

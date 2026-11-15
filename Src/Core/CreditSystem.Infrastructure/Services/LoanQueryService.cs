@@ -1,9 +1,6 @@
-using CreditSystem.Application.Configuration;
-using CreditSystem.Domain.Abstractions.Repositories;
 using CreditSystem.Domain.Abstractions.Services;
 using CreditSystem.Domain.Models.ReadModels;
 using Dapper;
-using Microsoft.Extensions.Options;
 using Npgsql;
 
 namespace CreditSystem.Infrastructure.Services;
@@ -11,28 +8,12 @@ namespace CreditSystem.Infrastructure.Services;
 public class LoanQueryService: ILoanQueryService
 {
     private readonly string _connectionString;
-    private readonly LateFeeConfiguration _lateFeeConfig;
-    private readonly IUnderwritingPolicyRepository _policyRepository;
 
-    public LoanQueryService(string connectionString, IOptions<LateFeeConfiguration> lateFeeConfig, IUnderwritingPolicyRepository policyRepository)
+    public LoanQueryService(string connectionString)
     {
         _connectionString = connectionString;
-        _lateFeeConfig = lateFeeConfig.Value;
-        _policyRepository = policyRepository;
     }
-    public async Task<bool> HasActiveLoansAsync(Guid customerId, CancellationToken ct = default)
-    {
-        const string sql = @"
-        SELECT EXISTS(
-            SELECT 1 FROM rm_loan_summaries 
-            WHERE customer_id = @CustomerId 
-            AND status IN ('Active', 'Delinquent')
-        )";
-    
-        await using var connection = new NpgsqlConnection(_connectionString);
-        return await connection.QuerySingleAsync<bool>(sql, new { CustomerId = customerId });
-    }
-    
+
     public async Task<LoanSummaryReadModel?> GetLoanSummaryAsync(Guid loanId, CancellationToken ct = default)
     {
         const string sql = @"
@@ -237,59 +218,6 @@ public class LoanQueryService: ILoanQueryService
         return results.ToList().AsReadOnly();
     }
     
-    public async Task<IReadOnlyList<ActiveLoanForAccrual>> GetActiveLoansForAccrualAsync(CancellationToken ct = default)
-    {
-        const string sql = @"
-        SELECT 
-            loan_id as LoanId,
-            customer_id as CustomerId,
-            current_balance as CurrentBalance,
-            interest_rate as InterestRate
-        FROM rm_loan_summaries 
-        WHERE status IN ('Active', 'Delinquent')
-        AND current_balance > 0";
-
-        await using var connection = new NpgsqlConnection(_connectionString);
-        var results = await connection.QueryAsync<ActiveLoanForAccrual>(sql);
-    
-        return results.ToList().AsReadOnly();
-    }
-    
-    public async Task<IReadOnlyList<OverdueLoanInfo>> GetLoansWithOverduePaymentsAsync(CancellationToken ct = default)
-    {
-        const string sql = @"
-        SELECT
-            ls.loan_id as LoanId,
-            ls.customer_id as CustomerId,
-            ls.payments_made + 1 as PaymentNumber,
-            ls.next_payment_date as DueDate,
-            ls.next_payment_amount as AmountDue,
-            'USD' as Currency,
-            EXTRACT(DAY FROM NOW() - ls.next_payment_date)::INT as DaysOverdue,
-            FALSE as AlreadyRecorded
-        FROM rm_loan_summaries ls
-        WHERE ls.status IN ('Active', 'Delinquent')
-        AND ls.next_payment_date < @CutoffDate
-        AND ls.current_balance > 0
-        AND NOT EXISTS (
-            SELECT 1 FROM rm_payment_history ph
-            WHERE ph.loan_id = ls.loan_id
-            AND ph.payment_number = ls.payments_made + 1
-        )
-        ORDER BY ls.next_payment_date ASC";
-
-        await using var connection = new NpgsqlConnection(_connectionString);
-
-        // Calcular fecha de corte usando grace period de la política institucional
-        var defaultPolicy = await _policyRepository.GetActiveAsync(ct);
-        var cutoffDate = DateTime.UtcNow.Date.AddDays(-defaultPolicy.GracePeriodDays);
-
-        var results = await connection.QueryAsync<OverdueLoanInfo>(
-            sql, new { CutoffDate = cutoffDate });
-
-        return results.ToList().AsReadOnly();
-    }
-    
     public async Task<IReadOnlyList<DefaultedLoanReadModel>> GetDefaultedLoansAsync(
         DateTime? fromDate = null,
         DateTime? toDate = null,
@@ -381,43 +309,6 @@ public class LoanQueryService: ILoanQueryService
         await using var connection = new NpgsqlConnection(_connectionString);
         var results = await connection.QueryAsync<PaidOffLoanReadModel>(sql, parameters);
 
-        return results.ToList().AsReadOnly();
-    }
-
-    public async Task<IReadOnlyList<LoanRiskInfo>> GetLoansForRiskClassificationAsync(CancellationToken ct = default)
-    {
-        const string sql = @"
-            SELECT
-                loan_id                                                  AS LoanId,
-                current_balance                                          AS CurrentBalance,
-                GREATEST(0, EXTRACT(DAY FROM NOW() - next_payment_date)::INT) AS DaysOverdue,
-                risk_category                                            AS CurrentRiskCategory
-            FROM rm_loan_summaries
-            WHERE status IN ('Active', 'Delinquent', 'Default')
-            AND next_payment_date IS NOT NULL
-            AND current_balance > 0";
-
-        await using var connection = new NpgsqlConnection(_connectionString);
-        var results = await connection.QueryAsync<LoanRiskInfo>(sql);
-        return results.ToList().AsReadOnly();
-    }
-
-    public async Task<IReadOnlyList<VariableRateLoanInfo>> GetActiveVariableRateLoansAsync(CancellationToken ct = default)
-    {
-        const string sql = @"
-            SELECT
-                loan_id           AS LoanId,
-                interest_rate     AS CurrentRate,
-                spread            AS Spread,
-                reference_rate_id AS ReferenceRateId
-            FROM rm_loan_summaries
-            WHERE status = 'Active'
-              AND rate_type = 'Variable'
-              AND reference_rate_id IS NOT NULL";
-
-        await using var connection = new NpgsqlConnection(_connectionString);
-        var results = await connection.QueryAsync<VariableRateLoanInfo>(
-            new CommandDefinition(sql, cancellationToken: ct));
         return results.ToList().AsReadOnly();
     }
 

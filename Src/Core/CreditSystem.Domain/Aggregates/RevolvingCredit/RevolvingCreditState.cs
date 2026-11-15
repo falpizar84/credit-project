@@ -29,6 +29,12 @@ public record RevolvingCreditState
     public DateTime? ClosedAt { get; init; }
     public int Version { get; init; }
 
+    /// <summary>
+    /// Estados de cuenta con mínimo > 0 aún no cumplidos. Un estado vencido y registrado como perdido
+    /// permanece aquí (un pago tardío no lo cumple). Vacío en snapshots anteriores a este campo.
+    /// </summary>
+    public IReadOnlyList<StatementObligation> OpenStatements { get; init; } = Array.Empty<StatementObligation>();
+
     public Money TotalOwed => CurrentBalance + AccruedInterest + PendingFees;
 
     public static RevolvingCreditState Initial => new()

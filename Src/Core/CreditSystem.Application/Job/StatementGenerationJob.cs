@@ -1,83 +1,76 @@
+using CreditSystem.Domain.Abstractions.EventStore;
 using CreditSystem.Domain.Abstractions.Repositories;
-using CreditSystem.Domain.Abstractions.Services;
-using CreditSystem.Domain.Exceptions;
 using Microsoft.Extensions.Logging;
 
 namespace CreditSystem.Application.Job;
 
+/// <summary>
+/// Generación de estados de cuenta del revolvente. D-00: enumera las líneas desde el event store y cada
+/// aggregate decide si su fecha de corte ya llegó.
+/// </summary>
 public class StatementGenerationJob : IStatementGenerationJob
 {
-    private readonly IRevolvingCreditQueryService _queryService;
+    private readonly IContractStreamCatalog _catalog;
     private readonly IRevolvingCreditRepository _repository;
+    private readonly TimeProvider _time;
     private readonly ILogger<StatementGenerationJob> _logger;
 
     public StatementGenerationJob(
-        IRevolvingCreditQueryService queryService,
+        IContractStreamCatalog catalog,
         IRevolvingCreditRepository repository,
+        TimeProvider time,
         ILogger<StatementGenerationJob> logger)
     {
-        _queryService = queryService;
+        _catalog = catalog;
         _repository = repository;
+        _time = time;
         _logger = logger;
     }
 
     public async Task ExecuteAsync(CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Starting statement generation job at {Time}", DateTime.UtcNow);
+        var asOf = _time.GetUtcNow().UtcDateTime;
+        _logger.LogInformation("Starting statement generation job at {Time}", asOf);
 
-        var today = DateTime.UtcNow.Date;
-        var creditLinesDueForStatement = await _queryService.GetDueForStatementAsync(today, cancellationToken);
+        var generated = 0;
+        var skipped = 0;
+        var errors = 0;
 
-        _logger.LogInformation("Found {Count} credit lines due for statement generation", creditLinesDueForStatement.Count);
-
-        var successCount = 0;
-        var errorCount = 0;
-
-        foreach (var creditLine in creditLinesDueForStatement)
+        await foreach (var creditLineId in _catalog.EnumerateAsync(
+                           ContractStreamTypes.RevolvingCredit, ct: cancellationToken))
         {
             try
             {
-                await GenerateStatementForCreditLineAsync(creditLine.CreditLineId, cancellationToken);
-                successCount++;
+                var aggregate = await _repository.GetByIdAsync(creditLineId, cancellationToken);
+                if (aggregate == null)
+                {
+                    _logger.LogWarning("Credit line {CreditLineId} not found for statement generation", creditLineId);
+                    errors++;
+                    continue;
+                }
+
+                if (!aggregate.TryGenerateStatement(asOf))
+                {
+                    skipped++;
+                    continue;
+                }
+
+                await _repository.SaveAsync(aggregate, cancellationToken);
+                generated++;
+
+                _logger.LogInformation(
+                    "Statement generated for credit line {CreditLineId}. Due date: {DueDate}",
+                    creditLineId, aggregate.State.PaymentDueDate);
             }
             catch (Exception ex)
             {
-                errorCount++;
-                _logger.LogError(ex, "Failed to generate statement for credit line {CreditLineId}", creditLine.CreditLineId);
+                errors++;
+                _logger.LogError(ex, "Failed to generate statement for credit line {CreditLineId}", creditLineId);
             }
         }
 
         _logger.LogInformation(
-            "Statement generation job completed. Success: {Success}, Errors: {Errors}",
-            successCount, errorCount);
-    }
-
-    private async Task GenerateStatementForCreditLineAsync(Guid creditLineId, CancellationToken cancellationToken)
-    {
-        var aggregate = await _repository.GetByIdAsync(creditLineId, cancellationToken);
-
-        if (aggregate == null)
-        {
-            _logger.LogWarning("Credit line {CreditLineId} not found for statement generation", creditLineId);
-            return;
-        }
-
-        try
-        {
-            aggregate.GenerateStatement();
-        }
-        catch (DomainException ex)
-        {
-            _logger.LogWarning(
-                "Cannot generate statement for credit line {CreditLineId}: {Error}",
-                creditLineId, ex.Message);
-            return;
-        }
-
-        await _repository.SaveAsync(aggregate, cancellationToken);
-
-        _logger.LogInformation(
-            "Statement generated for credit line {CreditLineId}. Due date: {DueDate}",
-            creditLineId, aggregate.State.PaymentDueDate);
+            "Statement generation job completed. Generated: {Generated}, Skipped: {Skipped}, Errors: {Errors}",
+            generated, skipped, errors);
     }
 }

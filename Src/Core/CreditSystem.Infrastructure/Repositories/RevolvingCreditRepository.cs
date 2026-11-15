@@ -9,7 +9,7 @@ namespace CreditSystem.Infrastructure.Repositories;
 public class RevolvingCreditRepository : IRevolvingCreditRepository
 {
     private readonly IEventStore _eventStore;
-    private const string StreamType = "RevolvingCredit";
+    private const string StreamType = ContractStreamTypes.RevolvingCredit;
 
     public RevolvingCreditRepository(IEventStore eventStore)
     {

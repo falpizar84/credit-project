@@ -57,7 +57,7 @@ public class LoanContractRepository : ILoanContractRepository
 
         await _eventStore.AppendAsync(
             aggregate.Id,
-            "LoanContract",
+            ContractStreamTypes.LoanContract,
             uncommitted,
             aggregate.State.Version - uncommitted.Count,
             ct);

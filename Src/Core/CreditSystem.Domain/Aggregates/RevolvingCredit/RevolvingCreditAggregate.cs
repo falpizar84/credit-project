@@ -106,7 +106,8 @@ public class RevolvingCreditAggregate
         }, isNew: true);
     }
 
-    public void ApplyPayment(Guid paymentId, Money amount, PaymentMethod method)
+    /// <param name="paidAt">Fecha de negocio del pago. Si es nula se usa la hora actual.</param>
+    public void ApplyPayment(Guid paymentId, Money amount, PaymentMethod method, DateTime? paidAt = null)
     {
         if (State.Status == RevolvingCreditStatus.Closed)
             throw new DomainException("Cannot apply payment: credit line is closed");
@@ -157,8 +158,11 @@ public class RevolvingCreditAggregate
             PrincipalPaid = principalPaid,
             NewBalance = newBalance,
             AvailableCredit = availableCredit,
-            Method = method
+            Method = method,
+            PaidAt = paidAt ?? DateTime.UtcNow
         }, isNew: true);
+
+        SettleStatementsPaidBy(paymentId, amount, (paidAt ?? DateTime.UtcNow).Date);
 
         // Auto-unfreeze if frozen and minimum payment was received
         if (State.Status == RevolvingCreditStatus.Frozen && 
@@ -198,12 +202,120 @@ public class RevolvingCreditAggregate
         }, isNew: true);
     }
 
-    public void GenerateStatement()
+    /// <summary>
+    /// Devengo diario idempotente por fecha. No hace nada si la línea no está Active/Frozen, no tiene saldo
+    /// o ya devengó hasta <paramref name="asOfDate"/>.
+    /// </summary>
+    /// <returns>true si se emitió <see cref="RevolvingInterestAccrued"/>.</returns>
+    public bool TryAccrueInterest(DateTime asOfDate)
+    {
+        if (State.Status is not (RevolvingCreditStatus.Active or RevolvingCreditStatus.Frozen))
+            return false;
+        if (State.CurrentBalance.Amount <= 0)
+            return false;
+
+        var periodEnd = asOfDate.Date;
+        var periodStart = State.LastInterestAccrualDate?.Date
+            ?? State.ActivatedAt?.Date
+            ?? periodEnd.AddDays(-1);
+
+        if (periodStart >= periodEnd)
+            return false;
+
+        var before = _uncommittedEvents.Count;
+        AccrueInterest(periodStart, periodEnd);
+        return _uncommittedEvents.Count > before;
+    }
+
+    /// <summary>
+    /// Regla vigente (decisión de producto, ver design.md): un único pago >= mínimo, con fecha de negocio en o
+    /// antes del vencimiento, cumple el estado de cuenta. Un pago tardío nunca lo cumple, y un estado ya
+    /// registrado como perdido tampoco se cumple después. Pagos acumulados, orden de asignación y reversos
+    /// quedan para un cambio posterior.
+    /// </summary>
+    private void SettleStatementsPaidBy(Guid paymentId, Money amount, DateTime paymentDate)
+    {
+        var settled = State.OpenStatements
+            .Where(s => !s.MissedRecorded
+                        && paymentDate <= s.DueDate.Date
+                        && amount.Amount >= s.MinimumPayment.Amount)
+            .OrderBy(s => s.DueDate)
+            .ToList();
+
+        foreach (var statement in settled)
+        {
+            Apply(new RevolvingStatementSettled
+            {
+                AggregateId = Id,
+                StatementId = statement.StatementId,
+                PaymentId = paymentId,
+                SettledAt = paymentDate
+            }, isNew: true);
+        }
+    }
+
+    /// <summary>
+    /// Registra como perdidos los estados de cuenta vencidos (vencimiento anterior a <paramref name="asOfDate"/>)
+    /// que no se cumplieron. Idempotente: cada estado de cuenta se registra una sola vez.
+    /// </summary>
+    /// <returns>Cantidad de <see cref="RevolvingPaymentMissed"/> emitidos.</returns>
+    public int TryRecordMissedPayments(DateTime asOfDate)
+    {
+        if (State.Status is not (RevolvingCreditStatus.Active or RevolvingCreditStatus.Frozen))
+            return 0;
+
+        var overdue = State.OpenStatements
+            .Where(s => !s.MissedRecorded && s.DueDate.Date < asOfDate.Date)
+            .OrderBy(s => s.DueDate)
+            .ToList();
+
+        foreach (var statement in overdue)
+        {
+            Apply(new RevolvingPaymentMissed
+            {
+                AggregateId = Id,
+                StatementId = statement.StatementId,
+                DueDate = statement.DueDate,
+                MinimumPayment = statement.MinimumPayment,
+                DetectedAt = asOfDate.Date,
+                ConsecutiveMissedPayments = State.ConsecutiveMissedPayments + 1
+            }, isNew: true);
+        }
+
+        return overdue.Count;
+    }
+
+    /// <summary>Días de atraso del estado de cuenta incumplido más antiguo a <paramref name="asOfDate"/>; 0 si no hay.</summary>
+    public int OldestDaysOverdue(DateTime asOfDate)
+    {
+        var oldest = State.OpenStatements
+            .Where(s => s.MissedRecorded)
+            .Select(s => (DateTime?)s.DueDate)
+            .Min();
+        return oldest is null ? 0 : Math.Max(0, (int)(asOfDate.Date - oldest.Value.Date).TotalDays);
+    }
+
+    /// <summary>
+    /// Genera el estado de cuenta si la línea está Active/Frozen y su próxima fecha de corte ya llegó.
+    /// </summary>
+    /// <returns>true si se emitió <see cref="StatementGenerated"/>.</returns>
+    public bool TryGenerateStatement(DateTime asOfDate)
+    {
+        if (State.Status is not (RevolvingCreditStatus.Active or RevolvingCreditStatus.Frozen))
+            return false;
+        if (State.NextStatementDate is not { } nextStatement || nextStatement.Date > asOfDate.Date)
+            return false;
+
+        GenerateStatement(asOfDate.Date);
+        return true;
+    }
+
+    public void GenerateStatement(DateTime? statementDateOverride = null)
     {
         if (State.Status != RevolvingCreditStatus.Active && State.Status != RevolvingCreditStatus.Frozen)
             throw new DomainException($"Cannot generate statement: status is {State.Status}");
 
-        var statementDate = DateTime.UtcNow.Date;
+        var statementDate = (statementDateOverride ?? DateTime.UtcNow).Date;
         var dueDate = statementDate.AddDays(State.GracePeriodDays);
 
         var percentagePayment = new Money(
@@ -225,7 +337,7 @@ public class RevolvingCreditAggregate
             minimumPayment = Money.Zero(State.CreditLimit.Currency);
         }
 
-        Apply(new StatementGenerated
+        var generated = new StatementGenerated
         {
             AggregateId = Id,
             StatementId = Guid.NewGuid(),
@@ -238,7 +350,20 @@ public class RevolvingCreditAggregate
             FeesCharged = State.PendingFees,
             NewBalance = State.TotalOwed,
             MinimumPayment = minimumPayment
-        }, isNew: true);
+        };
+        Apply(generated, isNew: true);
+
+        // Sin mínimo exigible el estado de cuenta nace cumplido y no puede generar mora.
+        if (minimumPayment.Amount <= 0)
+        {
+            Apply(new RevolvingStatementSettled
+            {
+                AggregateId = Id,
+                StatementId = generated.StatementId,
+                PaymentId = null,
+                SettledAt = statementDate
+            }, isNew: true);
+        }
     }
 
     public void Freeze(string reason)
@@ -384,6 +509,29 @@ public class RevolvingCreditAggregate
                 NextStatementDate = e.StatementDate.AddMonths(1),
                 PaymentDueDate = e.DueDate,
                 CurrentMinimumPayment = e.MinimumPayment,
+                OpenStatements = e.MinimumPayment.Amount > 0
+                    ? state.OpenStatements.Append(new StatementObligation
+                    {
+                        StatementId = e.StatementId,
+                        DueDate = e.DueDate,
+                        MinimumPayment = e.MinimumPayment
+                    }).ToList()
+                    : state.OpenStatements,
+                Version = state.Version + 1
+            },
+
+            RevolvingStatementSettled e => state with
+            {
+                OpenStatements = state.OpenStatements.Where(s => s.StatementId != e.StatementId).ToList(),
+                Version = state.Version + 1
+            },
+
+            RevolvingPaymentMissed e => state with
+            {
+                OpenStatements = state.OpenStatements
+                    .Select(s => s.StatementId == e.StatementId ? s with { MissedRecorded = true } : s)
+                    .ToList(),
+                ConsecutiveMissedPayments = e.ConsecutiveMissedPayments,
                 Version = state.Version + 1
             },
 

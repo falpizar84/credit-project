@@ -1,8 +1,12 @@
 using CreditSystem.Application.Job;
-using CreditSystem.Domain.Abstractions.Repositories;
-using CreditSystem.Domain.Abstractions.Services;
-using CreditSystem.Domain.Models.ReadModels;
+using CreditSystem.Domain.Abstractions;
+using CreditSystem.Domain.Abstractions.EventStore;
+using CreditSystem.Domain.Aggregates.LoanContract;
+using CreditSystem.Domain.Aggregates.LoanContract.Events;
+using CreditSystem.Domain.Enums;
 using CreditSystem.Domain.Services;
+using CreditSystem.Domain.Services.Amortization;
+using CreditSystem.Domain.ValueObjects;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
@@ -11,103 +15,101 @@ namespace CreditSystem.Tests.Application.Jobs;
 
 public class RiskClassificationJobTests
 {
-    private readonly ILoanQueryService _queryService = Substitute.For<ILoanQueryService>();
-    private readonly IRiskClassificationRepository _riskRepository = Substitute.For<IRiskClassificationRepository>();
+    private readonly IContractStreamCatalog _catalog = Substitute.For<IContractStreamCatalog>();
+    private readonly ILoanContractRepository _repository = Substitute.For<ILoanContractRepository>();
     private readonly RiskClassificationService _classifier = new();
 
     private RiskClassificationJob CreateJob() =>
-        new(_queryService, _riskRepository, _classifier, NullLogger<RiskClassificationJob>.Instance);
+        new(_catalog, _repository, _classifier, TimeProvider.System, NullLogger<RiskClassificationJob>.Instance);
+
+    private static LoanContractAggregate ActiveLoan()
+    {
+        var loan = LoanContractAggregate.Create(
+            Guid.NewGuid(), new Money(10_000m, "USD"), new InterestRate(12m, RateType.Fixed, 0m, null),
+            12, AmortizationMethod.French, new FrenchAmortizationCalculator(), new Dictionary<string, object>());
+        loan.Disburse("Transfer", "CR1");
+        loan.ConfirmDisbursement("test");
+        loan.ClearUncommittedEvents();
+        return loan;
+    }
+
+    private void CatalogReturns(params Guid[] ids) =>
+        _catalog.GetStreamIdsAsync(ContractStreamTypes.LoanContract, Arg.Any<Guid?>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
+            .Returns(call => call.ArgAt<Guid?>(1) is null
+                ? (IReadOnlyList<Guid>)ids.ToList()
+                : Array.Empty<Guid>());
 
     [Fact]
-    public async Task ExecuteAsync_LoanWithUnchangedCategory_SkipsUpdate()
+    public async Task ExecuteAsync_LoanWithoutCategory_IsClassifiedAndSaved()
     {
-        // A loan already classified as A1 (0 days overdue) → still A1 → no update
-        var loan = new LoanRiskInfo
-        {
-            LoanId = Guid.NewGuid(),
-            CurrentBalance = 10_000m,
-            DaysOverdue = 0,
-            CurrentRiskCategory = "A1"
-        };
-
-        _queryService.GetLoansForRiskClassificationAsync(Arg.Any<CancellationToken>())
-            .Returns(new List<LoanRiskInfo> { loan });
+        // Préstamo recién activado: nunca clasificado, aún no vencido → A1 (primera clasificación)
+        var loan = ActiveLoan();
+        CatalogReturns(loan.Id);
+        _repository.GetByIdAsync(loan.Id, Arg.Any<CancellationToken>()).Returns(loan);
 
         await CreateJob().ExecuteAsync();
 
-        await _riskRepository.DidNotReceive()
-            .UpdateRiskCategoryAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<decimal>(), Arg.Any<CancellationToken>());
+        await _repository.Received(1).SaveAsync(loan, Arg.Any<CancellationToken>());
+        loan.UncommittedEvents.OfType<LoanRiskCategoryChanged>().Should().ContainSingle()
+            .Which.PreviousCategory.Should().BeNull();
     }
 
     [Fact]
-    public async Task ExecuteAsync_LoanWithChangedCategory_CallsUpdateRepository()
+    public async Task ExecuteAsync_LoanAlreadyClassifiedWithSameCategory_IsNotSaved()
     {
-        // Loan currently A1 but now 45 days overdue → should become B1
-        var loanId = Guid.NewGuid();
-        var loan = new LoanRiskInfo
-        {
-            LoanId = loanId,
-            CurrentBalance = 20_000m,
-            DaysOverdue = 45,
-            CurrentRiskCategory = "A1"
-        };
-
-        _queryService.GetLoansForRiskClassificationAsync(Arg.Any<CancellationToken>())
-            .Returns(new List<LoanRiskInfo> { loan });
+        var loan = ActiveLoan();
+        loan.ClassifyRisk(DateTime.UtcNow, _classifier);
+        loan.ClearUncommittedEvents();
+        CatalogReturns(loan.Id);
+        _repository.GetByIdAsync(loan.Id, Arg.Any<CancellationToken>()).Returns(loan);
 
         await CreateJob().ExecuteAsync();
 
-        await _riskRepository.Received(1)
-            .UpdateRiskCategoryAsync(
-                loanId,
-                "B1",
-                20_000m * 0.05m,   // B1 provision rate = 5%
-                Arg.Any<CancellationToken>());
+        await _repository.DidNotReceive().SaveAsync(Arg.Any<LoanContractAggregate>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
-    public async Task ExecuteAsync_LoanWithNullCurrentCategory_TreatedAsChanged()
+    public async Task ExecuteAsync_LoanNotEligible_IsIgnoredByTheAggregate()
     {
-        // First-time classification: CurrentRiskCategory is null
-        var loanId = Guid.NewGuid();
-        var loan = new LoanRiskInfo
-        {
-            LoanId = loanId,
-            CurrentBalance = 5_000m,
-            DaysOverdue = 0,
-            CurrentRiskCategory = null
-        };
-
-        _queryService.GetLoansForRiskClassificationAsync(Arg.Any<CancellationToken>())
-            .Returns(new List<LoanRiskInfo> { loan });
+        // Aprobado sin desembolsar: el aggregate lo ignora, el job no guarda
+        var approved = LoanContractAggregate.Create(
+            Guid.NewGuid(), new Money(10_000m, "USD"), new InterestRate(12m, RateType.Fixed, 0m, null),
+            12, AmortizationMethod.French, new FrenchAmortizationCalculator(), new Dictionary<string, object>());
+        approved.ClearUncommittedEvents();
+        CatalogReturns(approved.Id);
+        _repository.GetByIdAsync(approved.Id, Arg.Any<CancellationToken>()).Returns(approved);
 
         await CreateJob().ExecuteAsync();
 
-        // null ≠ "A1" so update is called
-        await _riskRepository.Received(1)
-            .UpdateRiskCategoryAsync(
-                loanId,
-                "A1",
-                0m,
-                Arg.Any<CancellationToken>());
+        await _repository.DidNotReceive().SaveAsync(Arg.Any<LoanContractAggregate>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
-    public async Task ExecuteAsync_MultipleLoans_UpdatesOnlyChanged()
+    public async Task ExecuteAsync_LoanMissingFromAnyProjection_IsStillProcessed()
     {
-        var loan1 = new LoanRiskInfo { LoanId = Guid.NewGuid(), CurrentBalance = 10_000m, DaysOverdue = 0,   CurrentRiskCategory = "A1" }; // unchanged
-        var loan2 = new LoanRiskInfo { LoanId = Guid.NewGuid(), CurrentBalance = 10_000m, DaysOverdue = 45,  CurrentRiskCategory = "A1" }; // changed: A1 → B1
-        var loan3 = new LoanRiskInfo { LoanId = Guid.NewGuid(), CurrentBalance = 10_000m, DaysOverdue = 200, CurrentRiskCategory = "D"  }; // unchanged
-
-        _queryService.GetLoansForRiskClassificationAsync(Arg.Any<CancellationToken>())
-            .Returns(new List<LoanRiskInfo> { loan1, loan2, loan3 });
+        // D-00: el job solo depende del catálogo del event store y del repositorio de aggregates.
+        var loan = ActiveLoan();
+        CatalogReturns(loan.Id);
+        _repository.GetByIdAsync(loan.Id, Arg.Any<CancellationToken>()).Returns(loan);
 
         await CreateJob().ExecuteAsync();
 
-        // Only loan2 triggers an update
-        await _riskRepository.Received(1)
-            .UpdateRiskCategoryAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<decimal>(), Arg.Any<CancellationToken>());
-        await _riskRepository.Received(1)
-            .UpdateRiskCategoryAsync(loan2.LoanId, "B1", 10_000m * 0.05m, Arg.Any<CancellationToken>());
+        await _repository.Received(1).GetByIdAsync(loan.Id, Arg.Any<CancellationToken>());
+        await _repository.Received(1).SaveAsync(loan, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ErrorInOneLoan_DoesNotStopTheRun()
+    {
+        var failing = Guid.NewGuid();
+        var good = ActiveLoan();
+        CatalogReturns(failing, good.Id);
+        _repository.GetByIdAsync(failing, Arg.Any<CancellationToken>())
+            .Returns<LoanContractAggregate?>(_ => throw new InvalidOperationException("boom"));
+        _repository.GetByIdAsync(good.Id, Arg.Any<CancellationToken>()).Returns(good);
+
+        await CreateJob().ExecuteAsync();
+
+        await _repository.Received(1).SaveAsync(good, Arg.Any<CancellationToken>());
     }
 }

@@ -1,117 +1,117 @@
 using CreditSystem.Application.Configuration;
 using CreditSystem.Domain.Abstractions.Repositories;
-using CreditSystem.Domain.Abstractions.Services;
+using CreditSystem.Domain.Abstractions.EventStore;
 using CreditSystem.Domain.Aggregates.RevolvingCredit;
 using CreditSystem.Domain.Enums;
 using CreditSystem.Domain.Exceptions;
-using CreditSystem.Domain.Models.ReadModels;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 namespace CreditSystem.Application.Job;
 
+/// <summary>
+/// Detección de pagos perdidos del revolvente. D-00: enumera las líneas desde el event store y el aggregate
+/// decide qué estados de cuenta incumplieron (emite <c>RevolvingPaymentMissed</c> una sola vez por estado).
+/// </summary>
 public class RevolvingPaymentMissedJob : IRevolvingPaymentMissedJob
 {
-    private readonly IRevolvingCreditQueryService _queryService;
+    private readonly IContractStreamCatalog _catalog;
     private readonly IRevolvingCreditRepository _repository;
+    private readonly TimeProvider _time;
     private readonly ILogger<RevolvingPaymentMissedJob> _logger;
     private readonly RevolvingLateFeeConfiguration _config;
 
     public RevolvingPaymentMissedJob(
-        IRevolvingCreditQueryService queryService,
+        IContractStreamCatalog catalog,
         IRevolvingCreditRepository repository,
         IOptions<RevolvingLateFeeConfiguration> config,
+        TimeProvider time,
         ILogger<RevolvingPaymentMissedJob> logger)
     {
-        _queryService = queryService;
+        _catalog = catalog;
         _repository = repository;
         _config = config.Value;
+        _time = time;
         _logger = logger;
     }
 
     public async Task ExecuteAsync(CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Starting revolving payment missed detection job at {Time}", DateTime.UtcNow);
+        var asOf = _time.GetUtcNow().UtcDateTime;
+        _logger.LogInformation("Starting revolving payment missed detection job at {Time}", asOf);
 
-        var unpaidStatements = await _queryService.GetUnpaidStatementsAsync(cancellationToken);
+        var missed = 0;
+        var skipped = 0;
+        var errors = 0;
 
-        _logger.LogInformation("Found {Count} unpaid statements past due date", unpaidStatements.Count);
-
-        var successCount = 0;
-        var errorCount = 0;
-
-        foreach (var statement in unpaidStatements)
+        await foreach (var creditLineId in _catalog.EnumerateAsync(
+                           ContractStreamTypes.RevolvingCredit, ct: cancellationToken))
         {
             try
             {
-                await ProcessMissedPaymentAsync(statement, cancellationToken);
-                successCount++;
+                var aggregate = await _repository.GetByIdAsync(creditLineId, cancellationToken);
+                if (aggregate == null)
+                {
+                    _logger.LogWarning("Credit line {CreditLineId} not found", creditLineId);
+                    errors++;
+                    continue;
+                }
+
+                if (await ProcessAsync(aggregate, asOf, cancellationToken))
+                    missed++;
+                else
+                    skipped++;
             }
             catch (Exception ex)
             {
-                errorCount++;
-                _logger.LogError(ex, "Failed to process missed payment for credit line {CreditLineId}", statement.CreditLineId);
+                errors++;
+                _logger.LogError(ex, "Failed to process missed payment for credit line {CreditLineId}", creditLineId);
             }
         }
 
         _logger.LogInformation(
-            "Revolving payment missed job completed. Success: {Success}, Errors: {Errors}",
-            successCount, errorCount);
+            "Revolving payment missed job completed. Processed: {Missed}, Skipped: {Skipped}, Errors: {Errors}",
+            missed, skipped, errors);
     }
 
-    private async Task ProcessMissedPaymentAsync(RevolvingStatementReadModel statement, CancellationToken cancellationToken)
+    /// <returns>true si la línea tuvo cambios (pago perdido nuevo o congelamiento).</returns>
+    private async Task<bool> ProcessAsync(RevolvingCreditAggregate aggregate, DateTime asOf, CancellationToken ct)
     {
-        var aggregate = await _repository.GetByIdAsync(statement.CreditLineId, cancellationToken);
+        var newlyMissed = aggregate.TryRecordMissedPayments(asOf);
 
-        if (aggregate == null)
+        foreach (var statement in aggregate.State.OpenStatements.Where(s => s.MissedRecorded))
         {
-            _logger.LogWarning("Credit line {CreditLineId} not found", statement.CreditLineId);
-            return;
+            var lateFee = CalculateLateFee(statement.MinimumPayment.Amount, (int)(asOf.Date - statement.DueDate.Date).TotalDays);
+            if (lateFee > 0)
+                ApplyLateFee(aggregate, lateFee);
         }
 
-        // Skip closed credit lines
-        if (aggregate.State.Status == RevolvingCreditStatus.Closed)
-        {
-            return;
-        }
-
-        var daysOverdue = (int)(DateTime.UtcNow.Date - statement.DueDate.Date).TotalDays;
-
-        var lateFee = CalculateLateFee(statement.MinimumPayment, daysOverdue);
-
-        if (lateFee > 0)
-        {
-            await ApplyLateFeeAsync(aggregate, lateFee, cancellationToken);
-        }
-
-        // Freeze if significantly overdue
+        var daysOverdue = aggregate.OldestDaysOverdue(asOf);
         if (daysOverdue >= _config.DaysToFreeze && aggregate.State.Status == RevolvingCreditStatus.Active)
         {
             try
             {
                 aggregate.Freeze($"Payment overdue by {daysOverdue} days");
-
-                await _repository.SaveAsync(aggregate, cancellationToken);
-
                 _logger.LogWarning(
-                    "Credit line {CreditLineId} frozen due to {DaysOverdue} days overdue",
-                    statement.CreditLineId, daysOverdue);
+                    "Credit line {CreditLineId} frozen due to {DaysOverdue} days overdue", aggregate.Id, daysOverdue);
             }
             catch (DomainException ex)
             {
-                _logger.LogWarning("Cannot freeze credit line {CreditLineId}: {Error}",
-                    statement.CreditLineId, ex.Message);
+                _logger.LogWarning("Cannot freeze credit line {CreditLineId}: {Error}", aggregate.Id, ex.Message);
             }
         }
+
+        if (aggregate.UncommittedEvents.Count == 0 && newlyMissed == 0)
+            return false;
+
+        await _repository.SaveAsync(aggregate, ct);
+        return true;
     }
 
-    private async Task ApplyLateFeeAsync(RevolvingCreditAggregate aggregate, decimal lateFee, CancellationToken cancellationToken)
+    private void ApplyLateFee(RevolvingCreditAggregate aggregate, decimal lateFee)
     {
-        // Agregar evento de late fee (necesitamos crear este evento)
-        // Por ahora, lo manejamos actualizando directamente el read model
-        _logger.LogInformation(
-            "Late fee of {Fee} applied to credit line {CreditLineId}",
-            lateFee, aggregate.Id);
+        // Pendiente: el cargo por mora aún no es un evento del aggregate (fuera del alcance de este cambio).
+        _logger.LogInformation("Late fee of {Fee} applied to credit line {CreditLineId}", lateFee, aggregate.Id);
     }
 
     private decimal CalculateLateFee(decimal minimumPayment, int daysOverdue)

@@ -91,32 +91,6 @@ public class RevolvingCreditQueryService : IRevolvingCreditQueryService
         return results.ToList().AsReadOnly();
     }
 
-    public async Task<IReadOnlyList<RevolvingCreditSummaryReadModel>> GetActiveForInterestAccrualAsync(CancellationToken ct = default)
-    {
-        var sql = $@"
-            SELECT {RevolvingSummaryCols}
-            FROM rm_revolving_credit_summaries
-            WHERE status IN ('Active', 'Frozen')
-            AND current_balance > 0";
-
-        await using var connection = new NpgsqlConnection(_connectionString);
-        var results = await connection.QueryAsync<RevolvingCreditSummaryReadModel>(sql);
-        return results.ToList().AsReadOnly();
-    }
-
-    public async Task<IReadOnlyList<RevolvingCreditSummaryReadModel>> GetDueForStatementAsync(DateTime asOfDate, CancellationToken ct = default)
-    {
-        var sql = $@"
-            SELECT {RevolvingSummaryCols}
-            FROM rm_revolving_credit_summaries
-            WHERE status IN ('Active', 'Frozen')
-            AND next_statement_date <= @AsOfDate";
-
-        await using var connection = new NpgsqlConnection(_connectionString);
-        var results = await connection.QueryAsync<RevolvingCreditSummaryReadModel>(sql, new { AsOfDate = asOfDate });
-        return results.ToList().AsReadOnly();
-    }
-
     public async Task<IReadOnlyList<RevolvingTransactionReadModel>> GetTransactionsAsync(Guid creditLineId, int limit = 50, CancellationToken ct = default)
     {
         var sql = $@"
@@ -155,19 +129,5 @@ public class RevolvingCreditQueryService : IRevolvingCreditQueryService
 
         await using var connection = new NpgsqlConnection(_connectionString);
         return await connection.QueryFirstOrDefaultAsync<RevolvingStatementReadModel>(sql, new { CreditLineId = creditLineId });
-    }
-
-    public async Task<IReadOnlyList<RevolvingStatementReadModel>> GetUnpaidStatementsAsync(CancellationToken ct = default)
-    {
-        var sql = $@"
-            SELECT {RevolvingStatementCols}
-            FROM rm_revolving_statements
-            WHERE is_paid = FALSE
-            AND due_date < @Now
-            ORDER BY due_date ASC";
-
-        await using var connection = new NpgsqlConnection(_connectionString);
-        var results = await connection.QueryAsync<RevolvingStatementReadModel>(sql, new { Now = DateTime.UtcNow });
-        return results.ToList().AsReadOnly();
     }
 }
