@@ -1,3 +1,4 @@
+using CreditSystem.Domain.Abstractions.Services;
 using CreditSystem.Domain.Abstractions;
 using CreditSystem.Domain.Abstractions.EventStore;
 using CreditSystem.Domain.Abstractions.Repositories;
@@ -26,6 +27,7 @@ public class CreateContractCommandHandler : IRequestHandler<CreateContractComman
     private readonly IAmortizationCalculatorFactory _calculatorFactory;
     private readonly IReferenceRateRepository _referenceRateRepository;
     private readonly ILogger<CreateContractCommandHandler> _logger;
+    private readonly IBusinessDateProvider? _businessDate;
 
     public CreateContractCommandHandler(
         ILoanContractRepository repository,
@@ -38,8 +40,10 @@ public class CreateContractCommandHandler : IRequestHandler<CreateContractComman
         IUnderwritingPolicyRepository policyRepository,
         IAmortizationCalculatorFactory calculatorFactory,
         IReferenceRateRepository referenceRateRepository,
-        ILogger<CreateContractCommandHandler> logger)
+        ILogger<CreateContractCommandHandler> logger,
+        IBusinessDateProvider? businessDate = null)
     {
+        _businessDate = businessDate;
         _repository = repository;
         _customerService = customerService;
         _memberRepository = memberRepository;
@@ -187,6 +191,11 @@ public class CreateContractCommandHandler : IRequestHandler<CreateContractComman
         var effectiveOriginationFeeRate = product.OriginationFeeRate ?? policy.OriginationFeeRate;
         var originationFee = new Money(request.Amount * effectiveOriginationFeeRate / 100m, request.Currency);
 
+        // D-08: el calendario de pagos arranca en la fecha contable, no en el reloj del sistema.
+        DateTime? businessDate = _businessDate is null
+            ? null
+            : (await _businessDate.GetAsync(cancellationToken)).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
+
         var aggregate = LoanContractAggregate.Create(
             customerId: customer.Id,  // ID local, no el del CRM
             principal: principal,
@@ -201,7 +210,8 @@ public class CreateContractCommandHandler : IRequestHandler<CreateContractComman
                 ["EvaluationResults"] = evaluation.Results
             },
             originationFee: originationFee,
-            productId: request.ProductId
+            productId: request.ProductId,
+            businessDate: businessDate
         );
 
         await _repository.SaveAsync(aggregate, cancellationToken);

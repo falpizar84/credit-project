@@ -46,7 +46,7 @@
 - [x] 6.6 Migrar `StatementGenerationJob`
 - [x] 6.7 Migrar `RevolvingPaymentMissedJob` (**bloqueada**: falta la regla de dominio "estado de cuenta pagado", ver Open Questions de `design.md`)
 - [x] 6.8 Pruebas de aplicación por job (hechas para riesgo, devengo, mora, ajuste de tasa, devengo revolvente y estados de cuenta; falta el job de pago perdido del revolvente): contrato ausente de la proyección es procesado igual, contrato que no aplica se cuenta como omitido, error de un contrato no detiene la corrida
-- [ ] 6.9 Medir el tiempo de la corrida de cada job con un volumen representativo y registrar el resultado en `design.md`; si no es aceptable, parar y definir mitigación con el usuario
+- [x] 6.9 Medir el tiempo de la corrida de cada job con un volumen representativo y registrar el resultado en `design.md`; si no es aceptable, parar y definir mitigación con el usuario (medido con 2 323 streams: 28–158 s por job, aceptable; umbral de revisión y mitigaciones en `design.md`; jobs revolventes sin datos para medir)
 
 ## 7. Despachador sin huecos
 
@@ -66,14 +66,14 @@
 
 - [x] 9.1 Prueba de arquitectura por reflexión: ningún job, handler de comando ni servicio de aplicación recibe `ILoanQueryService` o `IRevolvingCreditQueryService` en su constructor; las consultas de la API quedan permitidas
 - [x] 9.2 Prueba de arquitectura: no existen sentencias de escritura sobre tablas `rm_*` fuera de las clases proyector
-- [ ] 9.3 Prueba de integración de reconstrucción: ejecutar los jobs con las proyecciones vacías y verificar que emiten los mismos eventos que con ellas pobladas; después reconstruir las proyecciones y comparar con el estado previo
+- [x] 9.3 Prueba de integración de reconstrucción: ejecutar los jobs con las proyecciones vacías y verificar que emiten los mismos eventos que con ellas pobladas; después reconstruir las proyecciones y comparar con el estado previo — `ProjectionReconstructionTests` (copias desechables de `credit_railway`): con proyecciones vacías los jobs emiten los mismos 22 eventos; la reconstrucción desde cero deja idénticas las 12 tablas `rm_*` frente a las mantenidas al día. Hallazgos corregidos: moneda en `AccrueInterest` (error previo, fallaba con CRC), deriva de `event_streams.version` (migración `20261115_RepairStreamVersionDrift.sql`, aplicada a `credit`) y columnas de negocio rellenadas con la hora de proyección (`last_payment_at`, `defaulted_at`, `next_action_date`, fecha de transacción del revolvente)
 
 ## 10. Cierre
 
-- [ ] 10.1 Ejecutar las pruebas de dominio, aplicación e integración afectadas (sin E2E) y confirmar que las existentes siguen pasando
+- [x] 10.1 Ejecutar las pruebas de dominio, aplicación e integración afectadas (sin E2E) y confirmar que las existentes siguen pasando (381 pasan, incluida la reconstrucción; fallan solo las 10 preexistentes de `LoanContractAggregateTests` ×9 y `MemberSharesRuleTests` ×1)
 - [ ] 10.2 Pedir al usuario que corra las pruebas E2E y compartir el resultado
-- [ ] 10.3 Actualizar `CLAUDE.md` (sección de proyecciones y de jobs) para reflejar que los jobs enumeran desde `event_streams` y que la clasificación de riesgo es un evento
-- [ ] 10.4 Marcar `events-as-sole-source-of-truth` y `d00-conformance-tests` como completados en el roadmap de `Docs/guia-core-bancario.md`
+- [x] 10.3 Actualizar `CLAUDE.md` (sección de proyecciones y de jobs) para reflejar que los jobs enumeran desde `event_streams` y que la clasificación de riesgo es un evento
+- [x] 10.4 Marcar `events-as-sole-source-of-truth` y `d00-conformance-tests` como completados en el roadmap de `Docs/guia-core-bancario.md`
 
 ## 11. Regla de préstamos activos desde eventos (CreateContractCommandHandler)
 

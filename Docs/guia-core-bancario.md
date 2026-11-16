@@ -499,8 +499,8 @@ Implementado como estrategias por jurisdicción (D-01):
 - [ ] C7 y D-08 en su parte mínima: fechas en los eventos, `ApplyEvent` determinista (`deterministic-event-replay`)
 - [ ] C2 y C3: estado por cuota y antigüedad de mora diaria (`installment-level-delinquency`)
 - [ ] C4, C6, C16: pagos en mora, cancelación atómica, idempotencia de pagos (`payment-channel-hardening`)
-- [ ] C8, C13 (violaciones de D-00): el batch enumera desde `event_streams` y el aggregate decide; la clasificación de riesgo se emite como evento; huecos de secuencia en el despachador (`events-as-sole-source-of-truth`)
-- [ ] Test de arquitectura de conformidad D-00: reconstruir proyecciones y comparar; ningún handler ni job lee `rm_*` para decidir (`d00-conformance-tests`)
+- [x] C8, C13 (violaciones de D-00): el batch enumera desde `event_streams` y el aggregate decide; la clasificación de riesgo se emite como evento; huecos de secuencia en el despachador (`events-as-sole-source-of-truth`)
+- [x] Test de arquitectura de conformidad D-00: reconstruir proyecciones y comparar; ningún handler ni job lee `rm_*` para decidir (`d00-conformance-tests`)
 - [ ] C17: autenticación y autorización mínima (`api-authentication`)
 - [ ] C24: versionar el esquema base (`baseline-schema-migration`)
 
@@ -508,7 +508,8 @@ Implementado como estrategias por jurisdicción (D-01):
 
 - [ ] D-09: estructura de bounded contexts (`bounded-context-structure`), propuesta arquitectónica
 - [ ] D-01/D-02: `JurisdictionProfile` y `EntityCapabilities` (`jurisdiction-profile`). Bloqueada por Q-01
-- [ ] D-08 completo: `BusinessDay` y cierre diario orquestado (`business-day-and-eod`)
+- [x] D-08, primer tramo: fecha contable persistida como stream `BusinessDay`, avance controlado, jobs y comandos usando `IBusinessDateProvider` (`business-date`)
+- [ ] D-08 completo: `EodRun` y cierre diario orquestado, zona horaria y corte por jurisdicción, feriados y fecha valor (`business-day-and-eod`)
 - [ ] D-07: contabilidad general, plantillas contables, contabilizar los préstamos existentes y cuadre diario (`general-ledger`)
 - [ ] Party/CIF único con KYC básico y listas de sanciones (`party-cif-kyc`)
 - [ ] Catálogo de productos versionado y tarifario (`product-catalog-and-fees`)

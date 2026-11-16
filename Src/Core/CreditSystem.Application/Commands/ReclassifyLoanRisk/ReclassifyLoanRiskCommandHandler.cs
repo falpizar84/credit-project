@@ -31,7 +31,7 @@ public class ReclassifyLoanRiskCommandHandler
         bool changed;
         try
         {
-            changed = aggregate.ReclassifyRiskManually(request.Category, DateTime.UtcNow);
+            changed = aggregate.ReclassifyRiskManually(request.Category, aggregate.BusinessDate);
         }
         catch (DomainException ex)
         {

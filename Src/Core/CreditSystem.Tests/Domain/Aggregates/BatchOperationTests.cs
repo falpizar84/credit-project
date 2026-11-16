@@ -64,6 +64,23 @@ public class BatchOperationTests
     }
 
     [Fact]
+    public void Loan_TryAccrueInterest_NonUsdLoan_AccruesInLoanCurrency()
+    {
+        // Regresión: el interés se creaba en USD por defecto y fallaba con "Currency mismatch" en cualquier otra moneda.
+        var loan = CreditSystem.Domain.Aggregates.LoanContract.LoanContractAggregate.Create(
+            Guid.NewGuid(), new Money(1_000_000m, "CRC"), new InterestRate(12m, RateType.Fixed, 0m, null), 12,
+            AmortizationMethod.French, new FrenchAmortizationCalculator(), new Dictionary<string, object>());
+        loan.Disburse("Transfer", "CR1");
+        loan.ConfirmDisbursement("test");
+        var asOf = loan.State.DisbursedAt!.Value.Date.AddDays(3);
+
+        loan.TryAccrueInterest(asOf).Should().BeTrue();
+
+        loan.State.AccruedInterest.Currency.Should().Be("CRC");
+        loan.State.AccruedInterest.Amount.Should().BeGreaterThan(0);
+    }
+
+    [Fact]
     public void Loan_TryAccrueInterest_SameDateTwice_IsIdempotent()
     {
         var loan = CreateActiveLoan();

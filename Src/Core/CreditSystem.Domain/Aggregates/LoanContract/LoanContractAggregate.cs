@@ -17,6 +17,21 @@ public class LoanContractAggregate
     public LoanContractState State { get; private set; }
     public IReadOnlyList<IDomainEvent> UncommittedEvents => _uncommittedEvents.AsReadOnly();
 
+    private DateTime? _businessDate;
+
+    /// <summary>
+    /// Fecha contable con la que opera el aggregate (D-08). Los repositorios la fijan al cargar. El respaldo al reloj
+    /// real solo existe para aggregates construidos a mano (pruebas); el código de aplicación no depende de él.
+    /// </summary>
+    public DateTime BusinessDate => _businessDate ?? DateTime.UtcNow;
+
+    /// <summary>Fija la fecha contable de las próximas operaciones (se usa solo la parte de fecha).</summary>
+    public LoanContractAggregate WithBusinessDate(DateTime businessDate)
+    {
+        _businessDate = DateTime.SpecifyKind(businessDate.Date, DateTimeKind.Utc);
+        return this;
+    }
+
     // Private constructor for factory method
     private LoanContractAggregate()
     {
@@ -34,14 +49,16 @@ public class LoanContractAggregate
         IAmortizationCalculator calculator,
         Dictionary<string, object> evaluationMetadata,
         Money? originationFee = null,
-        Guid? productId = null)
+        Guid? productId = null,
+        DateTime? businessDate = null)
     {
         var aggregate = new LoanContractAggregate();
+        if (businessDate.HasValue) aggregate.WithBusinessDate(businessDate.Value);
         var id = Guid.NewGuid();
 
         aggregate.Id = id;
 
-        var schedule = calculator.Calculate(principal, rate, termMonths, DateTime.UtcNow);
+        var schedule = calculator.Calculate(principal, rate, termMonths, aggregate.BusinessDate);
         var fee = originationFee ?? Money.Zero(principal.Currency);
 
         aggregate.Apply(new ContractCreated
@@ -87,7 +104,7 @@ public class LoanContractAggregate
             Amount = State.Principal,
             DisbursementMethod = method,
             DestinationAccount = destinationAccount,
-            DisbursedAt = DateTime.UtcNow
+            DisbursedAt = BusinessDate
         }, isNew: true);
     }
 
@@ -99,7 +116,7 @@ public class LoanContractAggregate
         {
             AggregateId = Id,
             ConfirmedBy = confirmedBy,
-            DisbursedAt = DateTime.UtcNow
+            DisbursedAt = BusinessDate
         }, isNew: true);
     }
 
@@ -111,7 +128,7 @@ public class LoanContractAggregate
         {
             AggregateId = Id,
             Reason = reason,
-            FailedAt = DateTime.UtcNow
+            FailedAt = BusinessDate
         }, isNew: true);
     }
 
@@ -121,7 +138,7 @@ public class LoanContractAggregate
 
         var interest = State.InterestRate.CalculateDailyInterest(State.CurrentBalance);
         var days = (periodEnd - periodStart).Days;
-        var totalInterest = new Money(interest.Amount * days);
+        var totalInterest = new Money(interest.Amount * days, interest.Currency);
 
         Apply(new InterestAccrued
         {
@@ -191,7 +208,7 @@ public class LoanContractAggregate
                 TotalPrincipalPaid = State.Principal,
                 TotalInterestPaid = State.AccruedInterest + dist.InterestPaid,
                 TotalFeesPaid = State.TotalFees,
-                PaidOffAt = DateTime.UtcNow,
+                PaidOffAt = BusinessDate,
                 EarlyPayoff = State.PaymentsMade < State.TermMonths
             }, isNew: true);
         }
@@ -212,7 +229,7 @@ public class LoanContractAggregate
             ?? throw new DomainException($"Payment {paymentNumber} not found in schedule");
 
         var amountDue = scheduledPayment?.TotalPayment ?? Money.Zero(State.Principal.Currency);
-        var daysOverdue = (int)(DateTime.UtcNow.Date - dueDate.Date).TotalDays;
+        var daysOverdue = (int)(BusinessDate.Date - dueDate.Date).TotalDays;
         var penalty = penaltyInterest ?? Money.Zero(State.Principal.Currency);
 
         Apply(new PaymentMissed
@@ -253,7 +270,7 @@ public class LoanContractAggregate
         if (State.NextPaymentDue == null)
             return 0;
     
-        var days = (int)(DateTime.UtcNow.Date - State.NextPaymentDue.Value.Date).TotalDays;
+        var days = (int)(BusinessDate.Date - State.NextPaymentDue.Value.Date).TotalDays;
         return Math.Max(0, days);
     }
 
@@ -267,7 +284,7 @@ public class LoanContractAggregate
         {
             throw new DomainException("New balance after forgiveness must be greater than zero");
         }
-        var newSchedule = PaymentSchedule.Calculate(newPrincipal, newRate, newTermMonths, DateTime.UtcNow);
+        var newSchedule = PaymentSchedule.Calculate(newPrincipal, newRate, newTermMonths, BusinessDate);
 
         Apply(new ContractRestructured
         {
@@ -362,7 +379,7 @@ public class LoanContractAggregate
         if (entry is null)
             return null;
 
-        return new OverdueInstallment(paymentNumber, dueDate, entry.TotalPayment, Math.Max(0, (asOf - dueDate).Days));
+        return new OverdueInstallment(paymentNumber, dueDate, entry.TotalPayment, Math.Max(0, (asOf.Date - dueDate.Date).Days));
     }
 
     /// <summary>Referencia de tasa a consultar si el préstamo admite ajuste (Active y de tasa variable); si no, null.</summary>
@@ -460,7 +477,10 @@ public class LoanContractAggregate
         {
             Id = @event.AggregateId;
         }
-        
+
+        if (isNew && @event is DomainEvent { BusinessDate: null } unstamped)
+            @event = unstamped with { BusinessDate = BusinessDate.Date };
+
         State = ApplyEvent(State, @event);
         
         if (isNew)
@@ -542,7 +562,7 @@ public class LoanContractAggregate
                 TotalFees = state.TotalFees - e.FeePaid,
                 TotalSocialCapitalContributed = state.TotalSocialCapitalContributed + e.SocialCapitalContributed,
                 PaymentsMade = state.PaymentsMade + 1,
-                LastPaymentDate = DateTime.UtcNow,
+                LastPaymentDate = e.BusinessDate ?? e.OccurredAt,
                 NextPaymentDue = state.Schedule.Entries
                     .FirstOrDefault(x => x.PaymentNumber == e.PaymentNumber + 1)?.DueDate,
                 Status = state.PaymentsMissed > 0 && e.NewBalance.Amount > 0
@@ -563,7 +583,7 @@ public class LoanContractAggregate
             ContractDefaulted e => state with
             {
                 Status = ContractStatus.Default,
-                DefaultedAt = DateTime.UtcNow,
+                DefaultedAt = e.BusinessDate ?? e.OccurredAt,
                 Version = state.Version + 1
             },
 

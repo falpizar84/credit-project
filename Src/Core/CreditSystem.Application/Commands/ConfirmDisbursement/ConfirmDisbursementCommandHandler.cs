@@ -30,7 +30,7 @@ public class ConfirmDisbursementCommandHandler : IRequestHandler<ConfirmDisburse
             return ConfirmDisbursementResponse.Failed($"Loan {request.LoanId} not found");
         }
 
-        var confirmedAt = DateTime.UtcNow;
+        var confirmedAt = aggregate.BusinessDate;
 
         try
         {

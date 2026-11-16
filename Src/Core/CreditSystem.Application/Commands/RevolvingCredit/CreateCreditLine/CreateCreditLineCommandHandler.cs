@@ -1,3 +1,4 @@
+using CreditSystem.Domain.Abstractions.Services;
 using CreditSystem.Domain.Abstractions.Repositories;
 
 using CreditSystem.Domain.Aggregates.RevolvingCredit;
@@ -14,13 +15,16 @@ public class CreateCreditLineCommandHandler : IRequestHandler<CreateCreditLineCo
     private readonly ICustomerReadRepository _customerService;
     private readonly ContractEngine _contractEngine;
     private readonly ILogger<CreateCreditLineCommandHandler> _logger;
+    private readonly IBusinessDateProvider? _businessDate;
 
     public CreateCreditLineCommandHandler(
         IRevolvingCreditRepository repository,
         ICustomerReadRepository customerService,
         ContractEngine contractEngine,
-        ILogger<CreateCreditLineCommandHandler> logger)
+        ILogger<CreateCreditLineCommandHandler> logger,
+        IBusinessDateProvider? businessDate = null)
     {
+        _businessDate = businessDate;
         _repository = repository;
         _customerService = customerService;
         _contractEngine = contractEngine;
@@ -71,6 +75,10 @@ public class CreateCreditLineCommandHandler : IRequestHandler<CreateCreditLineCo
         }
 
         // 3. Crear aggregate
+        DateTime? businessDate = _businessDate is null
+            ? null
+            : (await _businessDate.GetAsync(cancellationToken)).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
+
         var aggregate = RevolvingCreditAggregate.Create(
             customerId: customer.Id,
             creditLimit: new Money(request.CreditLimit, request.Currency),
@@ -78,7 +86,8 @@ public class CreateCreditLineCommandHandler : IRequestHandler<CreateCreditLineCo
             minimumPaymentPercentage: request.MinimumPaymentPercentage,
             minimumPaymentAmount: new Money(request.MinimumPaymentAmount, request.Currency),
             billingCycleDay: request.BillingCycleDay,
-            gracePeriodDays: request.GracePeriodDays);
+            gracePeriodDays: request.GracePeriodDays,
+            businessDate: businessDate);
 
         await _repository.SaveAsync(aggregate, cancellationToken);
 

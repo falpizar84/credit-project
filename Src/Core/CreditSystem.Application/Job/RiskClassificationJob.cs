@@ -1,4 +1,5 @@
 using CreditSystem.Domain.Abstractions;
+using CreditSystem.Domain.Abstractions.Services;
 using CreditSystem.Domain.Abstractions.EventStore;
 using CreditSystem.Domain.Services;
 using Microsoft.Extensions.Logging;
@@ -14,26 +15,27 @@ public class RiskClassificationJob : IRiskClassificationJob
     private readonly IContractStreamCatalog _catalog;
     private readonly ILoanContractRepository _repository;
     private readonly RiskClassificationService _classifier;
-    private readonly TimeProvider _time;
+    private readonly IBusinessDateProvider _businessDate;
     private readonly ILogger<RiskClassificationJob> _logger;
 
     public RiskClassificationJob(
         IContractStreamCatalog catalog,
         ILoanContractRepository repository,
         RiskClassificationService classifier,
-        TimeProvider time,
+        IBusinessDateProvider businessDate,
         ILogger<RiskClassificationJob> logger)
     {
         _catalog = catalog;
         _repository = repository;
         _classifier = classifier;
-        _time = time;
+        _businessDate = businessDate;
         _logger = logger;
     }
 
     public async Task ExecuteAsync(CancellationToken cancellationToken = default)
     {
-        var asOf = _time.GetUtcNow().UtcDateTime;
+        // D-08: la fecha de negocio es la fecha contable, no el reloj del sistema.
+        var asOf = (await _businessDate.GetAsync(cancellationToken)).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
         _logger.LogInformation("Starting risk classification job at {Time}", asOf);
 
         var changed = 0;

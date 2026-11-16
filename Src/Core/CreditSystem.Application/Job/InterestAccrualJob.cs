@@ -1,5 +1,6 @@
 using CreditSystem.Domain.Abstractions;
 using CreditSystem.Domain.Abstractions.EventStore;
+using CreditSystem.Domain.Abstractions.Services;
 using Microsoft.Extensions.Logging;
 
 namespace CreditSystem.Application.Job;
@@ -12,24 +13,25 @@ public class InterestAccrualJob : IInterestAccrualJob
 {
     private readonly IContractStreamCatalog _catalog;
     private readonly ILoanContractRepository _repository;
-    private readonly TimeProvider _time;
+    private readonly IBusinessDateProvider _businessDate;
     private readonly ILogger<InterestAccrualJob> _logger;
 
     public InterestAccrualJob(
         IContractStreamCatalog catalog,
         ILoanContractRepository repository,
-        TimeProvider time,
+        IBusinessDateProvider businessDate,
         ILogger<InterestAccrualJob> logger)
     {
         _catalog = catalog;
         _repository = repository;
-        _time = time;
+        _businessDate = businessDate;
         _logger = logger;
     }
 
     public async Task ExecuteAsync(CancellationToken cancellationToken = default)
     {
-        var asOf = _time.GetUtcNow().UtcDateTime;
+        // D-08: la fecha de negocio es la fecha contable, no el reloj del sistema.
+        var asOf = (await _businessDate.GetAsync(cancellationToken)).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
         _logger.LogInformation("Starting interest accrual job at {Time}", asOf);
 
         var accrued = 0;

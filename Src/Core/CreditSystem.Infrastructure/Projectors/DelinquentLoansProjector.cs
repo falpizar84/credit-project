@@ -95,7 +95,7 @@ public class DelinquentLoansProjector : IProjection
                 DaysOverdue = e.DaysOverdue,
                 PaymentsMissed = loan.PaymentsMissed + 1,
                 LastPaymentAt = loan.LastPaymentAt,
-                NextActionDate = DateTime.UtcNow.AddDays(3).Date,
+                NextActionDate = (e.BusinessDate ?? e.OccurredAt).AddDays(3).Date,
                 CollectionStatus = "pending_contact",
                 CreatedAt = DateTime.UtcNow,
                 UpdatedAt = DateTime.UtcNow
@@ -125,7 +125,7 @@ public class DelinquentLoansProjector : IProjection
                 UPDATE rm_delinquent_loans 
                 SET current_balance = @Balance,
                     total_owed = @TotalOwed,
-                    last_payment_at = @Now,
+                    last_payment_at = @PaidAt,
                     updated_at = @Now
                 WHERE loan_id = @LoanId";
 
@@ -134,6 +134,7 @@ public class DelinquentLoansProjector : IProjection
                 LoanId = e.AggregateId,
                 Balance = e.NewBalance.Amount,
                 TotalOwed = loan.TotalOwed,
+                PaidAt = (e.BusinessDate ?? e.OccurredAt),
                 Now = DateTime.UtcNow
             }, ct);
         }

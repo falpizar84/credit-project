@@ -1,4 +1,5 @@
 using CreditSystem.Application.Configuration;
+using CreditSystem.Domain.Abstractions.Services;
 using CreditSystem.Domain.Abstractions;
 using CreditSystem.Domain.Abstractions.EventStore;
 using CreditSystem.Domain.Abstractions.Repositories;
@@ -18,7 +19,7 @@ public class PaymentMissedJob : IPaymentMissedJob
     private readonly ILogger<PaymentMissedJob> _logger;
     private readonly LateFeeConfiguration _lateFeeConfig;
     private readonly IUnderwritingPolicyRepository _policyRepository;
-    private readonly TimeProvider _time;
+    private readonly IBusinessDateProvider _businessDate;
 
     public PaymentMissedJob(
         IContractStreamCatalog catalog,
@@ -26,10 +27,10 @@ public class PaymentMissedJob : IPaymentMissedJob
         IOptions<LateFeeConfiguration> lateFeeConfig,
         ILogger<PaymentMissedJob> logger,
         IUnderwritingPolicyRepository policyRepository,
-        TimeProvider time)
+        IBusinessDateProvider businessDate)
     {
         _catalog = catalog;
-        _time = time;
+        _businessDate = businessDate;
         _repository = repository;
         _lateFeeConfig = lateFeeConfig.Value;
         _logger = logger;
@@ -38,7 +39,8 @@ public class PaymentMissedJob : IPaymentMissedJob
 
     public async Task ExecuteAsync(CancellationToken cancellationToken = default)
     {
-        var asOf = _time.GetUtcNow().UtcDateTime;
+        // D-08: la fecha de negocio es la fecha contable, no el reloj del sistema.
+        var asOf = (await _businessDate.GetAsync(cancellationToken)).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
         _logger.LogInformation("Starting payment missed detection job at {Time}", asOf);
 
         var policy = await _policyRepository.GetActiveAsync(cancellationToken);

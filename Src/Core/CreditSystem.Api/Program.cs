@@ -35,7 +35,8 @@ builder.Services.AddHealthChecks()
     .AddNpgSql(creditDbConnectionString, name: "postgres")
     .AddCheck<UnderwritingPolicyHealthCheck>("underwriting-policy")
     .AddCheck<RabbitMqHealthCheck>("rabbitmq")
-    .AddCheck<ProjectionHealthCheck>("projection-health");
+    .AddCheck<ProjectionHealthCheck>("projection-health")
+    .AddCheck<BusinessDateHealthCheck>("business-date");
 
 //builder.Services.AddOpenApi();
 builder.Services.AddEndpointsApiExplorer();

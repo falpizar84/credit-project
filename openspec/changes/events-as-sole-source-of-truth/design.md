@@ -132,3 +132,16 @@ La prueba de arquitectura (tarea 9) encontró dos violaciones que la propuesta n
 - **`CreateContractCommandHandler` decide con una proyección.** `ActiveLoansRule` se alimenta de `ILoanQueryService.HasActiveLoansAsync`, que consulta `rm_loan_summaries`. Con la proyección atrasada, un cliente puede obtener un segundo préstamo que la regla debería rechazar. Corregirlo exige conocer los préstamos activos de un cliente sin proyección, cosa que hoy los streams no permiten (`event_streams` no guarda el cliente). Requiere una decisión de diseño propia (por ejemplo un aggregate o índice de eventos por cliente). Cambio sugerido: `customer-active-loans-from-events`.
 - **Los consumidores de pagos escriben en `rm_payment_tracking`.** `PaymentTrackingRepository`, `ProcessPaymentConsumer` y `ProcessRevolvingPaymentConsumer` actualizan esa tabla directamente, además del `PaymentTrackingProjector`. Es estado operativo del canal de pagos asíncrono mezclado con un read model. Se corrige junto con `payment-channel-hardening` (C4, C6, C16).
 
+## Medición de tiempos de los jobs (tarea 6.9)
+
+Prueba: `ProjectionReconstructionTests.Benchmark_JobDurations_WithMultipliedStreams` (se activa con `CREDIT_BENCH_COPIES=N`). Copia desechable de la base con los 23 streams reales multiplicados ×100: **2 323 streams, 10 504 eventos**. Base en el homelab (Postgres 16 en contenedor), cliente en un Mac por la red local, un solo hilo, sin snapshots.
+
+| Job | Tiempo | Por stream | Qué incluye |
+|---|---|---|---|
+| InterestAccrualJob | 158,5 s | ~68 ms | rehidratar + 2 222 escrituras de evento |
+| PaymentMissedJob | 55,6 s | ~24 ms | solo rehidratar (0 eventos) |
+| RiskClassificationJob | 31,7 s | ~14 ms | solo rehidratar |
+| RateAdjustmentJob | 28,5 s | ~12 ms | solo rehidratar |
+| Jobs revolventes | no medidos | — | no hay streams revolventes en la base de datos copiada |
+
+Conclusión: el costo es lineal por stream y dominado por viajes a la base (leer eventos de un stream, y un append por evento emitido). Para el volumen actual y el de corto plazo (miles de préstamos) un job nocturno tarda minutos, lo cual es **aceptable**. Extrapolando linealmente, ~100 000 préstamos serían ~3 h solo en devengo, lo que **no** sería aceptable; antes de llegar a ese orden hay que mitigar (snapshots para streams largos, procesar streams en paralelo con límite de concurrencia, y/o consolidar los jobs de solo lectura en una sola pasada por stream). No se implementa ahora (YAGNI), queda como umbral de revisión: reevaluar al superar ~10 000 streams o 15 min por job. Los jobs revolventes comparten el mismo patrón (catálogo + rehidratar) pero su tiempo real queda sin medir hasta tener datos revolventes.

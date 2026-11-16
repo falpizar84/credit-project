@@ -205,7 +205,7 @@ public class RevolvingCreditSummaryProjector : IProjection
             BalanceAfter = e.NewBalance.Amount,
             Description = $"Payment via {e.Method}",
             Reference = e.PaymentId.ToString(),
-            TransactionDate = DateTime.UtcNow,
+            TransactionDate = e.PaidAt ?? e.BusinessDate ?? e.OccurredAt,
             CreatedAt = DateTime.UtcNow
         };
 

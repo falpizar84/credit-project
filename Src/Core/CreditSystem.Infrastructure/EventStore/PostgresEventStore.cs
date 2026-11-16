@@ -394,8 +394,11 @@ public class PostgresEventStore : IEventStore
                 insertSql,
                 new { StreamId = streamId, StreamType = streamType, Now = DateTime.UtcNow },
                 transaction);
-            
-            return 0;
+
+            // Dos escritores pueden crear el mismo stream a la vez: ON CONFLICT DO NOTHING deja pasar al segundo
+            // sin fila propia. Se relee con bloqueo para ver la versión real; si otro ya escribió, el llamador
+            // recibe ConcurrencyException en lugar de una violación de unicidad en stored_events.
+            return await connection.QuerySingleAsync<int>(selectSql, new { StreamId = streamId }, transaction);
         }
 
         return version.Value;

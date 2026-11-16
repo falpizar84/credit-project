@@ -1,4 +1,5 @@
 using CreditSystem.Domain.Abstractions.EventStore;
+using CreditSystem.Domain.Abstractions.Services;
 using CreditSystem.Domain.Abstractions.Repositories;
 using Microsoft.Extensions.Logging;
 
@@ -12,24 +13,25 @@ public class StatementGenerationJob : IStatementGenerationJob
 {
     private readonly IContractStreamCatalog _catalog;
     private readonly IRevolvingCreditRepository _repository;
-    private readonly TimeProvider _time;
+    private readonly IBusinessDateProvider _businessDate;
     private readonly ILogger<StatementGenerationJob> _logger;
 
     public StatementGenerationJob(
         IContractStreamCatalog catalog,
         IRevolvingCreditRepository repository,
-        TimeProvider time,
+        IBusinessDateProvider businessDate,
         ILogger<StatementGenerationJob> logger)
     {
         _catalog = catalog;
         _repository = repository;
-        _time = time;
+        _businessDate = businessDate;
         _logger = logger;
     }
 
     public async Task ExecuteAsync(CancellationToken cancellationToken = default)
     {
-        var asOf = _time.GetUtcNow().UtcDateTime;
+        // D-08: la fecha de negocio es la fecha contable, no el reloj del sistema.
+        var asOf = (await _businessDate.GetAsync(cancellationToken)).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
         _logger.LogInformation("Starting statement generation job at {Time}", asOf);
 
         var generated = 0;

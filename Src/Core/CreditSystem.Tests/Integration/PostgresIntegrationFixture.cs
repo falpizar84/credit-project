@@ -83,6 +83,15 @@ public sealed class PostgresIntegrationFixture : IAsyncLifetime
         );
         CREATE INDEX idx_stored_events_sequence ON stored_events(sequence ASC);
 
+        CREATE TABLE event_snapshots (
+            id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            stream_id  UUID NOT NULL REFERENCES event_streams(stream_id),
+            state_data JSONB NOT NULL,
+            version    INT NOT NULL,
+            created_at TIMESTAMPTZ DEFAULT NOW(),
+            CONSTRAINT unique_snapshot_version UNIQUE (stream_id, version)
+        );
+
         CREATE TABLE event_outbox (
             id         UUID PRIMARY KEY,
             event_id   UUID NOT NULL REFERENCES stored_events(id),

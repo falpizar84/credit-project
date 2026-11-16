@@ -103,6 +103,75 @@ public class D00ConformanceTests
         stale.Should().BeEmpty("la excepción ya no aplica: retírala de KnownProjectionWriteExceptions");
     }
 
+    // ---- D-08: la fecha de negocio es la fecha contable, no el reloj del sistema ----
+
+    /// <summary>Handlers de comandos que aún estampan el reloj real, y por qué (marcas técnicas de seguimiento de pagos).</summary>
+    private static readonly Dictionary<string, string> KnownClockExceptions = new()
+    {
+        ["SubmitPaymentCommandHandler.cs"] = "payment-channel-hardening: marcas técnicas de rm_payment_tracking",
+        ["SubmitRevolvingPaymentCommandHandler.cs"] = "payment-channel-hardening: marcas técnicas de rm_payment_tracking",
+        ["PaymentAcceptedResponse.cs"] = "AcceptedAt es un instante técnico de la respuesta",
+        ["RevolvingPaymentAcceptedResponse.cs"] = "AcceptedAt es un instante técnico de la respuesta",
+        ["GetAmortizationTableQuery.cs"] = "GeneratedAt es el instante técnico de generación del documento",
+        ["GetBalanceLetterQuery.cs"] = "IssuedAt es el instante técnico de emisión; la fecha del saldo la fija el aggregate (revisar con general-ledger)"
+    };
+
+    [Fact]
+    public void Jobs_and_command_handlers_do_not_inject_TimeProvider()
+    {
+        var offenders = DecisionMakers()
+            .Where(t => t.GetConstructors().SelectMany(c => c.GetParameters()).Any(p => p.ParameterType == typeof(TimeProvider)))
+            .Select(t => t.Name)
+            .ToList();
+
+        offenders.Should().BeEmpty(
+            "D-08: la fecha de negocio sale de IBusinessDateProvider; el reloj del sistema es solo para marcas técnicas");
+    }
+
+    [Fact]
+    public void Jobs_and_decision_handlers_never_read_the_system_clock()
+    {
+        var root = Path.Combine(FindRepositoryRoot(), "Src", "Core", "CreditSystem.Application");
+        var files = Directory.EnumerateFiles(Path.Combine(root, "Job"), "*.cs")
+            .Concat(Directory.EnumerateFiles(Path.Combine(root, "Commands"), "*.cs", SearchOption.AllDirectories))
+            .Concat(Directory.EnumerateFiles(Path.Combine(root, "Queries"), "*.cs", SearchOption.AllDirectories))
+            .Where(f => !KnownClockExceptions.ContainsKey(Path.GetFileName(f)));
+
+        var offenders = files
+            .Where(f => Regex.IsMatch(File.ReadAllText(f), @"DateTime(Offset)?\.UtcNow|DateTime\.Now|GetUtcNow\("))
+            .Select(Path.GetFileName)
+            .ToList();
+
+        offenders.Should().BeEmpty(
+            "D-08: jobs, comandos y consultas de negocio no leen el reloj; usan la fecha contable " +
+            "(IBusinessDateProvider o aggregate.BusinessDate)");
+    }
+
+    [Fact]
+    public void Known_clock_exceptions_are_still_violations()
+    {
+        var root = Path.Combine(FindRepositoryRoot(), "Src", "Core", "CreditSystem.Application");
+        var current = Directory.EnumerateFiles(root, "*.cs", SearchOption.AllDirectories)
+            .Where(f => Regex.IsMatch(File.ReadAllText(f), @"DateTime(Offset)?\.UtcNow"))
+            .Select(Path.GetFileName)
+            .ToHashSet();
+
+        KnownClockExceptions.Keys.Where(k => !current.Contains(k)).Should()
+            .BeEmpty("la excepción ya no aplica: retírala de KnownClockExceptions");
+    }
+
+    [Theory]
+    [InlineData("LoanContract", "LoanContractAggregate.cs")]
+    [InlineData("RevolvingCredit", "RevolvingCreditAggregate.cs")]
+    public void Contract_aggregates_read_the_clock_only_in_the_BusinessDate_fallback(string folder, string file)
+    {
+        var path = Path.Combine(FindRepositoryRoot(), "Src", "Core", "CreditSystem.Domain", "Aggregates", folder, file);
+        var uses = File.ReadAllLines(path).Where(l => l.Contains("DateTime.UtcNow")).ToList();
+
+        uses.Should().ContainSingle("solo el respaldo de la propiedad BusinessDate puede leer el reloj")
+            .Which.Should().Contain("_businessDate ?? DateTime.UtcNow");
+    }
+
     private static readonly Regex WriteToReadModel = new(
         @"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(rm_\w+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);

@@ -1,4 +1,9 @@
+using CreditSystem.Application.Commands.AdvanceBusinessDate;
 using CreditSystem.Application.Job;
+using CreditSystem.Application.Queries.GetBusinessDate;
+using CreditSystem.Infrastructure.BusinessDate;
+using MediatR;
+using Microsoft.Extensions.Options;
 using CreditSystem.Domain.Abstractions;
 using CreditSystem.Domain.Abstractions.Repositories;
 using CreditSystem.Domain.Aggregates.RevolvingCredit.Events;
@@ -7,6 +12,8 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace CreditSystem.Api.EndPoints;
 
+public record AdvanceBusinessDateRequest(DateOnly ToDate, string Reason);
+
 public static class AdminEndpoints
 {
     public static void MapAdminEndpoints(this IEndpointRouteBuilder app)
@@ -14,6 +21,18 @@ public static class AdminEndpoints
         var group = app.MapGroup("/admin")
             .WithTags("Admin")
             .WithOpenApi();
+
+        // GET|POST /api/v1/admin/business-date - Fecha contable (D-08)
+        group.MapGet("/business-date", GetBusinessDate)
+            .WithName("GetBusinessDate")
+            .WithSummary("Current business date, advance mode and last advance")
+            .Produces(StatusCodes.Status200OK);
+
+        group.MapPost("/business-date/advance", AdvanceBusinessDate)
+            .WithName("AdvanceBusinessDate")
+            .WithSummary("Advance the business date forward (never backward)")
+            .Produces(StatusCodes.Status200OK)
+            .Produces(StatusCodes.Status400BadRequest);
 
         // POST /api/admin/jobs/interest-accrual - Ejecutar manualmente
         group.MapPost("/jobs/interest-accrual", RunInterestAccrualJob)
@@ -67,6 +86,43 @@ public static class AdminEndpoints
             .Produces(StatusCodes.Status404NotFound);
     }
     
+    private static async Task<IResult> GetBusinessDate(
+        [FromServices] IMediator mediator,
+        [FromServices] IOptions<BusinessDateOptions> options,
+        CancellationToken cancellationToken)
+    {
+        var result = await mediator.Send(new GetBusinessDateQuery(), cancellationToken);
+        return Results.Ok(new
+        {
+            BusinessDate = result.CurrentDate,
+            AdvanceMode = options.Value.AdvanceMode.ToString(),
+            CutoffUtcOffsetHours = options.Value.CutoffUtcOffsetHours,
+            LastAdvance = result.LastAdvance
+        });
+    }
+
+    private static async Task<IResult> AdvanceBusinessDate(
+        [FromBody] AdvanceBusinessDateRequest request,
+        HttpContext httpContext,
+        [FromServices] IMediator mediator,
+        CancellationToken cancellationToken)
+    {
+        var by = httpContext.Request.Headers.TryGetValue("X-User-Id", out var uid) && !string.IsNullOrWhiteSpace(uid)
+            ? uid.ToString()
+            : "admin";
+
+        var result = await mediator.Send(new AdvanceBusinessDateCommand
+        {
+            ToDate = request.ToDate,
+            Reason = request.Reason,
+            AdvancedBy = by
+        }, cancellationToken);
+
+        return result.Success
+            ? Results.Ok(new { PreviousDate = result.PreviousDate, BusinessDate = result.NewDate })
+            : Results.BadRequest(new { Error = result.Error });
+    }
+
     private static async Task<IResult> RunPaymentMissedJob(
         [FromServices] IPaymentMissedJob job,
         CancellationToken cancellationToken)
@@ -93,18 +149,29 @@ public static class AdminEndpoints
         if (aggregate == null)
             return Results.NotFound();
 
-        var periodEnd = DateTime.UtcNow.Date;
+        // D-08: el devengo usa la fecha contable (la que el repositorio fijó al cargar), no el reloj del sistema.
+        var asOf = aggregate.BusinessDate.Date;
         var periodStart = aggregate.State.LastInterestAccrualDate?.Date
             ?? aggregate.State.DisbursedAt?.Date
-            ?? periodEnd.AddDays(-1);
+            ?? asOf.AddDays(-1);
+        var statusBefore = aggregate.State.Status;
 
-        try
+        if (!aggregate.TryAccrueInterest(asOf))
         {
-            aggregate.AccrueInterest(periodStart, periodEnd);
-        }
-        catch (DomainException ex)
-        {
-            return Results.BadRequest(new { Error = ex.Message });
+            var reason = statusBefore != CreditSystem.Domain.Enums.ContractStatus.Active
+                ? $"El préstamo no está Active (estado: {statusBefore})"
+                : aggregate.State.CurrentBalance.Amount <= 0
+                    ? "El préstamo no tiene saldo"
+                    : $"Ya devengado hasta {periodStart:yyyy-MM-dd}; la fecha contable es {asOf:yyyy-MM-dd}";
+
+            return Results.Ok(new
+            {
+                LoanId = id,
+                Skipped = true,
+                Reason = reason,
+                BusinessDate = asOf,
+                AccruedInterest = aggregate.State.AccruedInterest.Amount
+            });
         }
 
         await repository.SaveAsync(aggregate, cancellationToken);
@@ -112,12 +179,14 @@ public static class AdminEndpoints
         return Results.Ok(new
         {
             LoanId = id,
+            Skipped = false,
             AccruedInterest = aggregate.State.AccruedInterest.Amount,
             PeriodStart = periodStart,
-            PeriodEnd = periodEnd
+            PeriodEnd = asOf,
+            BusinessDate = asOf
         });
     }
-    
+
     private static async Task<IResult> RunRevolvingInterestAccrualJob(
     [FromServices] IRevolvingInterestAccrualJob job,
     CancellationToken cancellationToken)
@@ -152,31 +221,21 @@ private static async Task<IResult> AccrueInterestForCreditLine(
     if (aggregate == null)
         return Results.NotFound();
 
-    var periodEnd = DateTime.UtcNow.Date;
+    // D-08: fecha contable, no reloj del sistema; idempotente por fecha como el job.
+    var asOf = aggregate.BusinessDate.Date;
     var periodStart = aggregate.State.LastInterestAccrualDate?.Date
         ?? aggregate.State.ActivatedAt?.Date
-        ?? periodEnd.AddDays(-1);
+        ?? asOf.AddDays(-1);
 
-    if (periodStart >= periodEnd)
-    {
-        periodStart = periodEnd.AddDays(-1);
-    }
-
-    try
-    {
-        aggregate.AccrueInterest(periodStart, periodEnd);
-    }
-    catch (DomainException ex)
-    {
-        return Results.BadRequest(new { Error = ex.Message });
-    }
-
-    if (!aggregate.UncommittedEvents.Any())
+    if (!aggregate.TryAccrueInterest(asOf))
     {
         return Results.Ok(new
         {
             CreditLineId = id,
-            Message = "No interest to accrue (zero balance or already accrued)"
+            Skipped = true,
+            Reason = $"Sin interés por devengar (saldo cero, línea no activa o ya devengado hasta {periodStart:yyyy-MM-dd}); la fecha contable es {asOf:yyyy-MM-dd}",
+            BusinessDate = asOf,
+            AccruedInterest = aggregate.State.AccruedInterest.Amount
         });
     }
 
@@ -185,9 +244,11 @@ private static async Task<IResult> AccrueInterestForCreditLine(
     return Results.Ok(new
     {
         CreditLineId = id,
+        Skipped = false,
         AccruedInterest = aggregate.State.AccruedInterest.Amount,
         PeriodStart = periodStart,
-        PeriodEnd = periodEnd
+        PeriodEnd = asOf,
+        BusinessDate = asOf
     });
 }
 
@@ -203,7 +264,7 @@ private static async Task<IResult> GenerateStatementForCreditLine(
 
     try
     {
-        aggregate.GenerateStatement();
+        aggregate.GenerateStatement(aggregate.BusinessDate);
     }
     catch (DomainException ex)
     {

@@ -22,7 +22,7 @@ public class GetPayoffAmountQueryHandler : IRequestHandler<GetPayoffAmountQuery,
             return null;
 
         var state = aggregate.State;
-        var asOfDate = request.AsOfDate ?? DateTime.UtcNow;
+        var asOfDate = request.AsOfDate ?? aggregate.BusinessDate;
 
         // Calculate accrued interest since the last accrual date
         var additionalInterest = 0m;

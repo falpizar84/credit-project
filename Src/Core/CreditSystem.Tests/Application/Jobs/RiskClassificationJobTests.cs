@@ -20,7 +20,7 @@ public class RiskClassificationJobTests
     private readonly RiskClassificationService _classifier = new();
 
     private RiskClassificationJob CreateJob() =>
-        new(_catalog, _repository, _classifier, TimeProvider.System, NullLogger<RiskClassificationJob>.Instance);
+        new(_catalog, _repository, _classifier, new FixedTimeProvider(DateTime.UtcNow), NullLogger<RiskClassificationJob>.Instance);
 
     private static LoanContractAggregate ActiveLoan()
     {

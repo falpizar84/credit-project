@@ -1,3 +1,4 @@
+using CreditSystem.Infrastructure.BusinessDate;
 using CreditSystem.Application.Configuration;
 using CreditSystem.Infrastructure.Members;
 using CreditSystem.Application.Job;
@@ -26,6 +27,7 @@ using CreditSystem.Infrastructure.Workers;
 using MassTransit;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -57,6 +59,12 @@ public static class DependencyInjection
                 sp.GetRequiredService<IHashGenerator>(),
                 sp.GetRequiredService<ILogger<PostgresEventStore>>(),
                 TimeSpan.FromSeconds(sp.GetRequiredService<IOptions<ProjectionDispatcherOptions>>().Value.VisibilityWarnAfterSeconds)));
+        services.Configure<BusinessDateOptions>(configuration.GetSection("BusinessDate"));
+        services.TryAddSingleton(TimeProvider.System);
+        services.AddSingleton<BusinessDateCache>();
+        services.AddScoped<IBusinessDayRepository, BusinessDayRepository>();
+        services.AddScoped<IBusinessDateProvider, BusinessDateProvider>();
+        services.AddHostedService<BusinessDateAdvanceWorker>();
         services.AddScoped<ILoanContractRepository, LoanContractRepository>();
         
         
@@ -166,6 +174,7 @@ public static class DependencyInjection
         services.AddTransient<UnderwritingPolicyHealthCheck>();
         services.AddTransient<RabbitMqHealthCheck>();
         services.AddTransient<ProjectionHealthCheck>();
+        services.AddTransient<BusinessDateHealthCheck>();
         return services;
     }
 

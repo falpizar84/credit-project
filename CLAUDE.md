@@ -60,6 +60,22 @@ CreditSystem.Domain (no external framework dependencies)
 
 **Projection system** — Projections are **asynchronous and eventually consistent**. Handlers only write to the event store; `ProjectionDispatcherWorker` (background service) reads events from `stored_events` and dispatches them to all registered `IProjection` implementations. `IProjectionEngine` remains registered in DI but is no longer called from command handlers or jobs. Read models live in `CreditSystem.Domain/Models/ReadModels/`.
 
+**D-00 (events are the only truth)** — No command handler or job may read `rm_*` projections to decide anything; `D00ConformanceTests` enforces it. Consequences in code:
+- *Jobs* (`InterestAccrualJob`, `PaymentMissedJob`, `RiskClassificationJob`, revolving jobs) enumerate streams with `IContractStreamCatalog.EnumerateAsync` (reads `event_streams`), rehydrate the aggregate and ask the **aggregate** whether the operation applies (`TryAccrueInterest`, `GetOverdueInstallment`, statement obligations). Time comes from `TimeProvider`.
+- *Risk classification* is a domain event emitted by the aggregate, not a column written by a job.
+- *Customer's active loans* (`ActiveLoansRule` input) come from `IContractStreamCatalog.GetLoanStreamIdsByCustomerAsync` + rehydration + `LoanContractState.CountsAsActiveLoan`, never from `ILoanQueryService`.
+- *Projectors* must derive every business column from event data (`OccurredAt`, `PaidAt`), never from `DateTime.UtcNow`, so a rebuild reproduces the same tables (`ProjectionReconstructionTests`).
+- *Dispatcher* reads `stored_events` through the safe read (`xmin < pg_snapshot_xmin`): it never delivers a row past one whose transaction is still open, so no event is skipped. `ProjectionDispatcherOptions.VisibilityWarnAfterSeconds` (default 30) logs a warning when a row stays blocked.
+- *Migrations for drift*: `event_streams.version` must equal `MAX(stored_events.version)`; see `20261115_RepairStreamVersionDrift.sql`.
+
+**D-08 (fecha contable)** — La fecha de negocio no es el reloj del servidor: es la fecha contable, el estado de un aggregate `BusinessDay` event-sourced (eventos `BusinessDayOpened` y `BusinessDateAdvanced`, solo hacia adelante, con quién y por qué). Consecuencias en código:
+- `IBusinessDateProvider` (Domain) es la única fuente de la fecha de negocio para jobs, handlers y endpoints. Los jobs la leen una vez por corrida; `TimeProvider` y `DateTime.UtcNow` quedan para marcas técnicas (`OccurredAt`, auditoría, reintentos).
+- Los repositorios de préstamo y revolvente fijan `aggregate.BusinessDate` al cargar (`WithBusinessDate`); los aggregates deciden y fechan con esa propiedad. `Create(...)` recibe `businessDate`.
+- Todo evento nuevo lleva `BusinessDate` (campo de `DomainEvent`, nulo en eventos históricos: el respaldo es `OccurredAt`). `ApplyEvent` no lee el reloj. Los proyectores usan `e.BusinessDate ?? e.OccurredAt`.
+- La fecha avanza con `POST /api/v1/admin/business-date/advance` (consulta: `GET .../business-date`). `BusinessDate:AdvanceMode`: `FollowSystemClock` (por defecto, transitorio hasta `business-day-and-eod`: un worker la avanza un día por evento cuando el reloj cruza la medianoche de Costa Rica, `CutoffUtcOffsetHours = -6`) o `Manual`.
+- `D00ConformanceTests` verifica que jobs, comandos y consultas no lean el reloj (lista explícita de excepciones técnicas) y que los aggregates de contrato solo lo lean en el respaldo de `BusinessDate`.
+- Para probar devengos o mora sin esperar días reales, avanza la fecha contable (ver `Docs/manual-pruebas-postman.md`).
+
 **Rules engine** — `ContractEngine` evaluates a sorted list of `IContractRule` implementations when creating a loan. Rules: `CreditScoreRule`, `DebtToIncomeRule`, `CollateralRule`, `MaxLoanAmountRule`, `ActiveLoansRule`, `MemberSharesRule`, `PaymentCapacityRule`. Hard-stop rules (implement `IHardStopRule`) abort evaluation immediately. The engine accumulates rate adjustments and returns an `Approved`/`Rejected` `ContractEvaluationResponse`.
 
 - `ContractEngine` constructor takes only `IEnumerable<IContractRule>` — it does **not** receive `UnderwritingPolicy` directly.

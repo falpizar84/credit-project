@@ -1,3 +1,4 @@
+using CreditSystem.Domain.Abstractions.Services;
 using CreditSystem.Domain.Abstractions.EventStore;
 using CreditSystem.Domain.Abstractions.Repositories;
 using CreditSystem.Domain.Aggregates.RevolvingCredit;
@@ -11,9 +12,12 @@ public class RevolvingCreditRepository : IRevolvingCreditRepository
     private readonly IEventStore _eventStore;
     private const string StreamType = ContractStreamTypes.RevolvingCredit;
 
-    public RevolvingCreditRepository(IEventStore eventStore)
+    private readonly IBusinessDateProvider? _businessDate;
+
+    public RevolvingCreditRepository(IEventStore eventStore, IBusinessDateProvider? businessDate = null)
     {
         _eventStore = eventStore;
+        _businessDate = businessDate;
     }
 
     public async Task<RevolvingCreditAggregate?> GetByIdAsync(Guid id, CancellationToken ct = default)
@@ -23,7 +27,13 @@ public class RevolvingCreditRepository : IRevolvingCreditRepository
         if (!events.Any())
             return null;
 
-        return new RevolvingCreditAggregate(null, events);
+        var aggregate = new RevolvingCreditAggregate(null, events);
+
+        // D-08: todo aggregate cargado opera con la fecha contable vigente, no con el reloj del sistema.
+        if (_businessDate is not null)
+            aggregate.WithBusinessDate((await _businessDate.GetAsync(ct)).ToDateTime(TimeOnly.MinValue));
+
+        return aggregate;
     }
 
     public async Task SaveAsync(RevolvingCreditAggregate aggregate, CancellationToken ct = default)

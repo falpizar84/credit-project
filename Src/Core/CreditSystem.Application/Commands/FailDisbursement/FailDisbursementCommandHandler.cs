@@ -30,7 +30,7 @@ public class FailDisbursementCommandHandler : IRequestHandler<FailDisbursementCo
             return FailDisbursementResponse.Error($"Loan {request.LoanId} not found");
         }
 
-        var failedAt = DateTime.UtcNow;
+        var failedAt = aggregate.BusinessDate;
 
         try
         {

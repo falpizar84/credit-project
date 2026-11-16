@@ -1,4 +1,5 @@
 using CreditSystem.Application.Configuration;
+using CreditSystem.Domain.Abstractions.Services;
 using CreditSystem.Domain.Abstractions.Repositories;
 using CreditSystem.Domain.Abstractions.EventStore;
 using CreditSystem.Domain.Aggregates.RevolvingCredit;
@@ -17,7 +18,7 @@ public class RevolvingPaymentMissedJob : IRevolvingPaymentMissedJob
 {
     private readonly IContractStreamCatalog _catalog;
     private readonly IRevolvingCreditRepository _repository;
-    private readonly TimeProvider _time;
+    private readonly IBusinessDateProvider _businessDate;
     private readonly ILogger<RevolvingPaymentMissedJob> _logger;
     private readonly RevolvingLateFeeConfiguration _config;
 
@@ -25,19 +26,20 @@ public class RevolvingPaymentMissedJob : IRevolvingPaymentMissedJob
         IContractStreamCatalog catalog,
         IRevolvingCreditRepository repository,
         IOptions<RevolvingLateFeeConfiguration> config,
-        TimeProvider time,
+        IBusinessDateProvider businessDate,
         ILogger<RevolvingPaymentMissedJob> logger)
     {
         _catalog = catalog;
         _repository = repository;
         _config = config.Value;
-        _time = time;
+        _businessDate = businessDate;
         _logger = logger;
     }
 
     public async Task ExecuteAsync(CancellationToken cancellationToken = default)
     {
-        var asOf = _time.GetUtcNow().UtcDateTime;
+        // D-08: la fecha de negocio es la fecha contable, no el reloj del sistema.
+        var asOf = (await _businessDate.GetAsync(cancellationToken)).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
         _logger.LogInformation("Starting revolving payment missed detection job at {Time}", asOf);
 
         var missed = 0;

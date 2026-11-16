@@ -25,7 +25,7 @@ public class PaymentHistoryProjector : IProjection
                 Id = e.PaymentId,
                 LoanId = e.AggregateId,
                 PaymentNumber = e.PaymentNumber,
-                PaymentDate = e.OccurredAt,
+                PaymentDate = (e.BusinessDate ?? e.OccurredAt), // fecha contable (D-08); respaldo: OccurredAt en eventos históricos
                 TotalAmount = e.TotalAmount.Amount,
                 PrincipalPaid = e.PrincipalPaid.Amount,
                 InterestPaid = e.InterestPaid.Amount,

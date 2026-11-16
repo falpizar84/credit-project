@@ -14,6 +14,21 @@ public class RevolvingCreditAggregate
     public RevolvingCreditState State { get; private set; } = null!;
     public IReadOnlyList<IDomainEvent> UncommittedEvents => _uncommittedEvents.AsReadOnly();
 
+    private DateTime? _businessDate;
+
+    /// <summary>
+    /// Fecha contable con la que opera el aggregate (D-08). Los repositorios la fijan al cargar. El respaldo al reloj
+    /// real solo existe para aggregates construidos a mano (pruebas); el código de aplicación no depende de él.
+    /// </summary>
+    public DateTime BusinessDate => _businessDate ?? DateTime.UtcNow;
+
+    /// <summary>Fija la fecha contable de las próximas operaciones (se usa solo la parte de fecha).</summary>
+    public RevolvingCreditAggregate WithBusinessDate(DateTime businessDate)
+    {
+        _businessDate = DateTime.SpecifyKind(businessDate.Date, DateTimeKind.Utc);
+        return this;
+    }
+
     private RevolvingCreditAggregate()
     {
         State = RevolvingCreditState.Initial;
@@ -38,12 +53,14 @@ public class RevolvingCreditAggregate
         decimal minimumPaymentPercentage,
         Money minimumPaymentAmount,
         int billingCycleDay,
-        int gracePeriodDays)
+        int gracePeriodDays,
+        DateTime? businessDate = null)
     {
         if (billingCycleDay < 1 || billingCycleDay > 28)
             throw new DomainException("Billing cycle day must be between 1 and 28");
 
         var aggregate = new RevolvingCreditAggregate();
+        if (businessDate.HasValue) aggregate.WithBusinessDate(businessDate.Value);
         var id = Guid.NewGuid();
 
         aggregate.Id = id;
@@ -75,7 +92,7 @@ public class RevolvingCreditAggregate
         Apply(new CreditLineActivated
         {
             AggregateId = Id,
-            ActivatedAt = DateTime.UtcNow
+            ActivatedAt = BusinessDate
         }, isNew: true);
     }
 
@@ -102,7 +119,7 @@ public class RevolvingCreditAggregate
             Description = description,
             NewBalance = newBalance,
             AvailableCredit = availableCredit,
-            DrawnAt = DateTime.UtcNow
+            DrawnAt = BusinessDate
         }, isNew: true);
     }
 
@@ -159,10 +176,10 @@ public class RevolvingCreditAggregate
             NewBalance = newBalance,
             AvailableCredit = availableCredit,
             Method = method,
-            PaidAt = paidAt ?? DateTime.UtcNow
+            PaidAt = paidAt ?? BusinessDate
         }, isNew: true);
 
-        SettleStatementsPaidBy(paymentId, amount, (paidAt ?? DateTime.UtcNow).Date);
+        SettleStatementsPaidBy(paymentId, amount, (paidAt ?? BusinessDate).Date);
 
         // Auto-unfreeze if frozen and minimum payment was received
         if (State.Status == RevolvingCreditStatus.Frozen && 
@@ -173,7 +190,7 @@ public class RevolvingCreditAggregate
             {
                 AggregateId = Id,
                 Reason = "Minimum payment received",
-                UnfrozenAt = DateTime.UtcNow
+                UnfrozenAt = BusinessDate
             }, isNew: true);
         }
     }
@@ -315,7 +332,7 @@ public class RevolvingCreditAggregate
         if (State.Status != RevolvingCreditStatus.Active && State.Status != RevolvingCreditStatus.Frozen)
             throw new DomainException($"Cannot generate statement: status is {State.Status}");
 
-        var statementDate = (statementDateOverride ?? DateTime.UtcNow).Date;
+        var statementDate = (statementDateOverride ?? BusinessDate).Date;
         var dueDate = statementDate.AddDays(State.GracePeriodDays);
 
         var percentagePayment = new Money(
@@ -375,7 +392,7 @@ public class RevolvingCreditAggregate
         {
             AggregateId = Id,
             Reason = reason,
-            FrozenAt = DateTime.UtcNow
+            FrozenAt = BusinessDate
         }, isNew: true);
     }
 
@@ -388,7 +405,7 @@ public class RevolvingCreditAggregate
         {
             AggregateId = Id,
             Reason = reason,
-            UnfrozenAt = DateTime.UtcNow
+            UnfrozenAt = BusinessDate
         }, isNew: true);
     }
 
@@ -423,7 +440,7 @@ public class RevolvingCreditAggregate
             AggregateId = Id,
             Reason = reason,
             FinalBalance = State.CurrentBalance,
-            ClosedAt = DateTime.UtcNow
+            ClosedAt = BusinessDate
         }, isNew: true);
     }
 
@@ -437,6 +454,9 @@ public class RevolvingCreditAggregate
         {
             Id = @event.AggregateId;
         }
+
+        if (isNew && @event is DomainEvent { BusinessDate: null } unstamped)
+            @event = unstamped with { BusinessDate = BusinessDate.Date };
 
         State = ApplyEvent(State, @event);
 

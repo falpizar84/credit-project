@@ -155,7 +155,7 @@ public class LoanSummaryProjector : IProjection
                 accrued_penalty_interest = accrued_penalty_interest - @PenaltyInterestPaid,
                 total_fees = total_fees - @FeesPaid,
                 payments_made = @PaymentNumber,
-                last_payment_at = @Now,
+                last_payment_at = @PaidAt,
                 version = @Version,
                 updated_at = @Now
             WHERE loan_id = @LoanId";
@@ -168,6 +168,7 @@ public class LoanSummaryProjector : IProjection
             PenaltyInterestPaid = e.PenaltyInterestPaid.Amount,
             FeesPaid = e.FeePaid.Amount,
             PaymentNumber = e.PaymentNumber,
+            PaidAt = (e.BusinessDate ?? e.OccurredAt), // del evento, no de la hora de proyección: reconstruir da el mismo valor
             Version = e.Version,
             Now = DateTime.UtcNow
         }, ct);
@@ -208,7 +209,7 @@ public class LoanSummaryProjector : IProjection
         await _store.ExecuteAsync(sql, new
         {
             LoanId = e.AggregateId,
-            DefaultedAt = DateTime.UtcNow,
+            DefaultedAt = (e.BusinessDate ?? e.OccurredAt),
             Version = e.Version,
             Now = DateTime.UtcNow
         }, ct);

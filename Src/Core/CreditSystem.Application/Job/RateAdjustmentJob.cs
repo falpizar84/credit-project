@@ -1,4 +1,5 @@
 using CreditSystem.Domain.Abstractions;
+using CreditSystem.Domain.Abstractions.Services;
 using CreditSystem.Domain.Abstractions.EventStore;
 using CreditSystem.Domain.Abstractions.Repositories;
 using Microsoft.Extensions.Logging;
@@ -14,26 +15,27 @@ public class RateAdjustmentJob : IRateAdjustmentJob
     private readonly IContractStreamCatalog _catalog;
     private readonly ILoanContractRepository _repository;
     private readonly IReferenceRateRepository _referenceRateRepository;
-    private readonly TimeProvider _time;
+    private readonly IBusinessDateProvider _businessDate;
     private readonly ILogger<RateAdjustmentJob> _logger;
 
     public RateAdjustmentJob(
         IContractStreamCatalog catalog,
         ILoanContractRepository repository,
         IReferenceRateRepository referenceRateRepository,
-        TimeProvider time,
+        IBusinessDateProvider businessDate,
         ILogger<RateAdjustmentJob> logger)
     {
         _catalog = catalog;
         _repository = repository;
         _referenceRateRepository = referenceRateRepository;
-        _time = time;
+        _businessDate = businessDate;
         _logger = logger;
     }
 
     public async Task ExecuteAsync(CancellationToken cancellationToken = default)
     {
-        var asOf = _time.GetUtcNow().UtcDateTime;
+        // D-08: la fecha de negocio es la fecha contable, no el reloj del sistema.
+        var asOf = (await _businessDate.GetAsync(cancellationToken)).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
         _logger.LogInformation("Starting rate adjustment job at {Time}", asOf);
 
         var adjusted = 0;
