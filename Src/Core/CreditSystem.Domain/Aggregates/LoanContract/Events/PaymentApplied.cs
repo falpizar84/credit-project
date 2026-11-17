@@ -16,4 +16,8 @@ public record PaymentApplied : DomainEvent
     public int PaymentNumber { get; init; }
     public PaymentMethod Method { get; init; }
     public Money SocialCapitalContributed { get; init; }
+
+    /// <summary>Próxima cuota tras este pago (nulo si no quedan). Eventos históricos no lo traen.</summary>
+    public DateTime? NextPaymentDueDate { get; init; }
+    public decimal? NextPaymentAmount { get; init; }
 }

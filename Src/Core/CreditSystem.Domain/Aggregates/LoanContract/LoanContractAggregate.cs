@@ -183,6 +183,7 @@ public class LoanContractAggregate
         var dist = effectiveWaterfall.Apply(amountForLoan, context);
 
         var newBalance = State.CurrentBalance - dist.PrincipalPaid;
+        var nextEntry = State.Schedule.Entries.FirstOrDefault(x => x.PaymentNumber == State.PaymentsMade + 2);
 
         Apply(new PaymentApplied
         {
@@ -196,7 +197,9 @@ public class LoanContractAggregate
             NewBalance = newBalance,
             PaymentNumber = State.PaymentsMade + 1,
             Method = method,
-            SocialCapitalContributed = socialCapital
+            SocialCapitalContributed = socialCapital,
+            NextPaymentDueDate = nextEntry?.DueDate,
+            NextPaymentAmount = nextEntry?.TotalPayment.Amount
         }, isNew: true);
 
         if (newBalance.Amount == 0)

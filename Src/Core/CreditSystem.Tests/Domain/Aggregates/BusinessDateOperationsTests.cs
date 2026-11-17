@@ -81,6 +81,20 @@ public class BusinessDateOperationsTests
     }
 
     [Fact]
+    public void Payment_CarriesNextInstallment_FromTheSchedule()
+    {
+        var loan = ActiveLoanAt(Day0);
+        var second = loan.State.Schedule.Entries.First(x => x.PaymentNumber == 2);
+
+        loan.ApplyPayment(Guid.NewGuid(), new Money(1_000m, "CRC"), PaymentMethod.ACH);
+
+        var e = loan.UncommittedEvents.OfType<PaymentApplied>().Single();
+        e.NextPaymentDueDate.Should().Be(second.DueDate);
+        e.NextPaymentAmount.Should().Be(second.TotalPayment.Amount);
+        loan.State.NextPaymentDue.Should().Be(second.DueDate);
+    }
+
+    [Fact]
     public void Payment_UsesBusinessDate_ForLastPaymentDate()
     {
         var loan = ActiveLoanAt(Day0);

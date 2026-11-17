@@ -156,6 +156,8 @@ public class LoanSummaryProjector : IProjection
                 total_fees = total_fees - @FeesPaid,
                 payments_made = @PaymentNumber,
                 last_payment_at = @PaidAt,
+                next_payment_date   = CASE WHEN @HasNext THEN @NextPaymentDate   ELSE next_payment_date   END,
+                next_payment_amount = CASE WHEN @HasNext THEN @NextPaymentAmount ELSE next_payment_amount END,
                 version = @Version,
                 updated_at = @Now
             WHERE loan_id = @LoanId";
@@ -163,6 +165,11 @@ public class LoanSummaryProjector : IProjection
         await _store.ExecuteAsync(sql, new
         {
             LoanId = e.AggregateId,
+            // Los eventos nuevos siempre llevan BusinessDate y la próxima cuota (nula si ya no quedan);
+            // los históricos no la traen y conservan el valor previo.
+            HasNext = e.BusinessDate != null,
+            NextPaymentDate = e.NextPaymentDueDate,
+            NextPaymentAmount = e.NextPaymentAmount,
             NewBalance = e.NewBalance.Amount,
             InterestPaid = e.InterestPaid.Amount,
             PenaltyInterestPaid = e.PenaltyInterestPaid.Amount,

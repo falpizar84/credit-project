@@ -5,9 +5,11 @@ namespace CreditSystem.Domain.ValueObjects;
 
 public record PaymentSchedule
 {
-    public IReadOnlyList<AmortizationEntry> Entries { get; }
-    public Money TotalInterest { get; }
-    public Money TotalPayment { get; }
+    // [JsonInclude] + private set: System.Text.Json rellena estas propiedades al leer el evento.
+    // Sin esto, un calendario deserializado quedaba vacío (sin próxima cuota, sin mora detectable).
+    [JsonInclude] public IReadOnlyList<AmortizationEntry> Entries { get; private set; }
+    [JsonInclude] public Money TotalInterest { get; private set; }
+    [JsonInclude] public Money TotalPayment { get; private set; }
     public AmortizationMethod Method { get; init; }
 
     // Parameterless constructor for deserialization
