@@ -49,7 +49,7 @@ public static class RiskEndpoints
                 SUM(current_balance) AS TotalBalance,
                 SUM(estimated_provision) AS TotalProvision
             FROM rm_loan_summaries
-            WHERE status IN ('Active', 'Delinquent', 'Default')
+            WHERE status IN ('Active', 'PastDue', 'Default')
             AND risk_category IS NOT NULL
             GROUP BY risk_category
             ORDER BY risk_category";
@@ -60,7 +60,7 @@ public static class RiskEndpoints
                 COALESCE(SUM(current_balance), 0)       AS TotalPortfolioBalance,
                 COALESCE(SUM(estimated_provision), 0)   AS TotalRequiredProvision
             FROM rm_loan_summaries
-            WHERE status IN ('Active', 'Delinquent', 'Default')";
+            WHERE status IN ('Active', 'PastDue', 'Default')";
 
         await using var conn = new NpgsqlConnection(connectionString);
 
@@ -103,7 +103,7 @@ public static class RiskEndpoints
                 risk_category       AS RiskCategory
             FROM rm_loan_summaries
             WHERE risk_category = @Category
-            AND status IN ('Active', 'Delinquent', 'Default')
+            AND status IN ('Active', 'PastDue', 'Default')
             ORDER BY current_balance DESC";
 
         await using var conn = new NpgsqlConnection(connectionString);

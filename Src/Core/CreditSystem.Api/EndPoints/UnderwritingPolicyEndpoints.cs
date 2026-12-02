@@ -37,7 +37,8 @@ public static class UnderwritingPolicyEndpoints
         p.GracePeriodDays,
         p.PenaltyRate,
         p.OriginationFeeRate,
-        p.AutoDefaultThresholdDays);
+        p.AutoDefaultThresholdDays,
+        p.LateFeeAmount);
 }
 
 public record UnderwritingPolicyResponse(
@@ -51,4 +52,5 @@ public record UnderwritingPolicyResponse(
     int GracePeriodDays,
     decimal PenaltyRate,
     decimal OriginationFeeRate,
-    int AutoDefaultThresholdDays);
+    int AutoDefaultThresholdDays,
+    decimal LateFeeAmount);

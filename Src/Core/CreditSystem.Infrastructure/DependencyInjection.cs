@@ -79,6 +79,7 @@ public static class DependencyInjection
                 sp.GetRequiredService<ILogger<PostgresProjectionStore>>()));
         
         services.AddScoped<IProjection, LoanSummaryProjector>();
+        services.AddScoped<IProjection, LoanInstallmentsProjector>();
         services.AddScoped<IProjection, DelinquentLoansProjector>();
         services.AddScoped<IProjection, PaymentHistoryProjector>();
         services.AddScoped<IProjection, LoanPortfolioProjector>();

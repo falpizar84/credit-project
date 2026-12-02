@@ -129,7 +129,7 @@ public class BusinessDateOperationsTests
 
         loan.UncommittedEvents.OfType<PaymentMissed>().Single().DaysOverdue.Should().Be(10);
         loan.GetOverdueInstallment(loan.BusinessDate).Should().BeNull("la cuota ya quedó registrada como incumplida");
-        loan.State.Status.Should().Be(ContractStatus.Delinquent);
+        loan.State.Status.Should().Be(ContractStatus.PastDue);
     }
 
     [Fact]
@@ -146,6 +146,8 @@ public class BusinessDateOperationsTests
         // Eventos como los de antes de business-date: sin BusinessDate.
         var historical = loan.UncommittedEvents
             .Select(e => (IDomainEvent)((DomainEvent)e with { BusinessDate = null }))
+            // Un pago anterior a installment-level-delinquency tampoco traía el reparto por cuota.
+            .Select(e => e is PaymentApplied p ? p with { Allocations = null } : e)
             .ToList();
         var payment = historical.OfType<PaymentApplied>().Single();
 

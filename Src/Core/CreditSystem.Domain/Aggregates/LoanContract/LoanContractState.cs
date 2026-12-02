@@ -22,7 +22,16 @@ public record LoanContractState
     public int TermMonths { get; init; }
     public PaymentSchedule Schedule { get; init; }
     public int PaymentsMade { get; init; }
+    /// <summary>Historial: total de cuotas que han vencido sin cubrirse. No decide el estado operativo.</summary>
     public int PaymentsMissed { get; init; }
+
+    /// <summary>Estado de cada cuota del plan. Vacío solo en snapshots anteriores; el aggregate lo reconstruye del plan.</summary>
+    public IReadOnlyList<InstallmentState> Installments { get; init; } = Array.Empty<InstallmentState>();
+
+    /// <summary>Historial de atrasos: máximo de días de atraso, último atraso y última salida de mora (fechas contables).</summary>
+    public int MaxDaysPastDue { get; init; }
+    public DateTime? LastPastDueAt { get; init; }
+    public DateTime? LastCuredAt { get; init; }
     public DateTime? LastPaymentDate { get; init; }
     public DateTime? NextPaymentDue { get; init; }
     public DateTime? DisbursedAt { get; init; }
@@ -33,16 +42,19 @@ public record LoanContractState
     public DateTime? LastInterestAccrualDate { get; init; }
     public AmortizationMethod AmortizationMethod { get; init; }
 
+    /// <summary>Cómo se recalcula el plan al abonar a capital (por defecto: reducir plazo).</summary>
+    public PrepaymentRecalculation PrepaymentRecalculation { get; init; } = PrepaymentRecalculation.ReduceTerm;
+
     // Nulos en snapshots anteriores a la clasificación de riesgo como evento; los eventos posteriores los completan.
     public LoanRiskCategory? RiskCategory { get; init; }
     public decimal? EstimatedProvision { get; init; }
 
     public Money TotalOwed => CurrentBalance + AccruedInterest + AccruedPenaltyInterest + TotalFees;
-    public bool IsDelinquent => PaymentsMissed > 0;
+    public bool IsPastDue => Status == ContractStatus.PastDue;
     public bool IsActive => Status == ContractStatus.Active;
 
     /// <summary>El préstamo cuenta contra la regla de préstamos activos del cliente (vigente o en mora).</summary>
-    public bool CountsAsActiveLoan => Status is ContractStatus.Active or ContractStatus.Delinquent;
+    public bool CountsAsActiveLoan => Status is ContractStatus.Active or ContractStatus.PastDue;
 
     public static LoanContractState Initial => new()
     {

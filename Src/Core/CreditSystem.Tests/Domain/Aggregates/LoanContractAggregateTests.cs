@@ -195,18 +195,31 @@ public class LoanContractAggregateTests
     }
 
     [Fact]
-    public void ApplyPayment_ShouldIncrementPaymentsMade()
+    public void ApplyPayment_FullInstallment_IncrementsPaymentsMade()
     {
-        // Arrange
+        var contract = CreateValidContract();
+        contract.Disburse("WIRE", "123");
+        contract.ConfirmDisbursement("test");
+        var cuota = contract.State.Schedule.Entries.First().TotalPayment;
+
+        contract.ApplyPayment(Guid.NewGuid(), cuota, PaymentMethod.Wire);
+
+        contract.State.PaymentsMade.Should().Be(1);
+        contract.State.Installments.First().Status.Should().Be(InstallmentStatus.Paid);
+    }
+
+    [Fact]
+    public void ApplyPayment_Partial_DoesNotCountAsAPaidInstallment()
+    {
         var contract = CreateValidContract();
         contract.Disburse("WIRE", "123");
         contract.ConfirmDisbursement("test");
 
-        // Act
         contract.ApplyPayment(Guid.NewGuid(), new Money(500m, "USD"), PaymentMethod.Wire);
 
-        // Assert
-        contract.State.PaymentsMade.Should().Be(1);
+        contract.State.PaymentsMade.Should().Be(0);
+        contract.State.Installments.First().Status.Should().Be(InstallmentStatus.Partial);
+        contract.State.NextPaymentDue.Should().Be(contract.State.Schedule.Entries.First().DueDate);
     }
 
     [Fact]
@@ -312,7 +325,7 @@ public class LoanContractAggregateTests
         contract.RecordMissedPayment(1, DateTime.UtcNow.AddDays(-35), new Money(25m, "USD"));
 
         // Assert
-        contract.State.Status.Should().Be(ContractStatus.Delinquent);
+        contract.State.Status.Should().Be(ContractStatus.PastDue);
     }
 
     [Fact]
@@ -440,7 +453,7 @@ public class LoanContractAggregateTests
         contract.Disburse("WIRE", "123");
         contract.ConfirmDisbursement("test");
         contract.RecordMissedPayment(1, DateTime.UtcNow.AddDays(-35), new Money(25m, "USD"));
-        contract.State.Status.Should().Be(ContractStatus.Delinquent);
+        contract.State.Status.Should().Be(ContractStatus.PastDue);
 
         // Act
         contract.Restructure(
@@ -472,7 +485,7 @@ public class LoanContractAggregateTests
 
         // Assert
         act.Should().Throw<DomainException>()
-            .WithMessage("*only restructure delinquent or defaulted*");
+            .WithMessage("*only restructure past-due or defaulted*");
     }
 
     #endregion
@@ -522,6 +535,7 @@ public class LoanContractAggregateTests
         // Arrange
         var contract = CreateValidContract(principal: 10000m);
         contract.Disburse("WIRE", "123");
+        contract.ConfirmDisbursement("test");
         var penalty = new Money(15m, "USD");
 
         // Act
@@ -537,6 +551,7 @@ public class LoanContractAggregateTests
         // Arrange
         var contract = CreateValidContract(principal: 10000m);
         contract.Disburse("WIRE", "123");
+        contract.ConfirmDisbursement("test");
 
         // Act
         contract.RecordMissedPayment(1, DateTime.UtcNow.AddDays(-35), new Money(25m, "USD"));
@@ -560,6 +575,8 @@ public class LoanContractAggregateTests
             originationFee: new Money(100m, "USD")); // TotalFees = 100
 
         contract.Disburse("WIRE", "123");
+
+        contract.ConfirmDisbursement("test");
 
         // Accrue some regular interest
         contract.AccrueInterest(DateTime.UtcNow.AddDays(-30), DateTime.UtcNow);
@@ -590,6 +607,7 @@ public class LoanContractAggregateTests
         // Arrange
         var originalContract = CreateValidContract(principal: 10000m);
         originalContract.Disburse("WIRE", "123");
+        originalContract.ConfirmDisbursement("test");
         originalContract.ApplyPayment(Guid.NewGuid(), new Money(500m, "USD"), PaymentMethod.Wire);
 
         var events = originalContract.UncommittedEvents.ToList();
@@ -637,6 +655,8 @@ public class LoanContractAggregateTests
             evaluationMetadata: new Dictionary<string, object>());
 
         contract.Disburse("WIRE", "123");
+
+        contract.ConfirmDisbursement("test");
         contract.AccrueInterest(DateTime.UtcNow.AddDays(-30), DateTime.UtcNow);
 
         var interestBefore = contract.State.AccruedInterest.Amount;
@@ -662,6 +682,7 @@ public class LoanContractAggregateTests
         // Arrange
         var contract = CreateValidContract(principal: 10000m);
         contract.Disburse("WIRE", "123");
+        contract.ConfirmDisbursement("test");
         var balanceBefore = contract.State.CurrentBalance.Amount;
 
         var socialCapital = new Money(500m, "USD");
@@ -686,6 +707,7 @@ public class LoanContractAggregateTests
         // Arrange
         var contract = CreateValidContract(principal: 10000m);
         contract.Disburse("WIRE", "123");
+        contract.ConfirmDisbursement("test");
         var balanceBefore = contract.State.CurrentBalance.Amount;
 
         var socialCapital = new Money(200m, "USD");
@@ -708,6 +730,7 @@ public class LoanContractAggregateTests
         // Arrange
         var contract = CreateValidContract(principal: 10000m);
         contract.Disburse("WIRE", "123");
+        contract.ConfirmDisbursement("test");
 
         // Act: two payments each with 300 social capital
         var sc = new Money(300m, "USD");
@@ -733,6 +756,8 @@ public class LoanContractAggregateTests
             originationFee: new Money(100m, "USD"));
 
         contract.Disburse("WIRE", "123");
+
+        contract.ConfirmDisbursement("test");
         contract.AccrueInterest(DateTime.UtcNow.AddDays(-30), DateTime.UtcNow);
 
         var feesBefore = contract.State.TotalFees.Amount;    // 100

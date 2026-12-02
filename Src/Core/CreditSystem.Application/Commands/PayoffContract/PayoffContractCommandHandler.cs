@@ -51,7 +51,7 @@ public class PayoffContractCommandHandler : IRequestHandler<PayoffContractComman
         }
 
         if (aggregate.State.Status != ContractStatus.Active &&
-            aggregate.State.Status != ContractStatus.Delinquent &&
+            aggregate.State.Status != ContractStatus.PastDue &&
             aggregate.State.Status != ContractStatus.Restructured)
         {
             return PayoffContractResponse.Failed(

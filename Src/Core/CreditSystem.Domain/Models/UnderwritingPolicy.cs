@@ -13,4 +13,5 @@ public record UnderwritingPolicy(
     decimal OriginationFeeRate = 0m,
     bool EnforceSharesCapacityLimit = false,
     decimal MaxDtiRatio = 0.50m,
+    decimal LateFeeAmount = 0m,
     string Id = "default");

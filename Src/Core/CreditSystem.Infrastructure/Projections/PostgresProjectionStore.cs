@@ -119,4 +119,10 @@ public class PostgresProjectionStore : IProjectionStore
             input.Select((c, i) => i > 0 && char.IsUpper(c) ? "_" + c : c.ToString()))
             .ToLowerInvariant();
     }
+
+    public async Task<IReadOnlyList<T>> QueryAsync<T>(string sql, object? parameters = null, CancellationToken ct = default)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        return (await connection.QueryAsync<T>(sql, parameters)).ToList();
+    }
 }

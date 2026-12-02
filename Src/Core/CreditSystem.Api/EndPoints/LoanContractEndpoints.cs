@@ -1,6 +1,6 @@
 using CreditSystem.Api.EndPoints.Dtos;
 using CreditSystem.Application.Commands.ApplyPayment;
-using CreditSystem.Application.Commands.ConfirmDisbursement;
+using CreditSystem.Application.Commands.ChangePrepaymentRecalculation;using CreditSystem.Application.Commands.ConfirmDisbursement;
 using CreditSystem.Application.Commands.CreateContract;
 using CreditSystem.Application.Commands.DefaultContract;
 using CreditSystem.Application.Commands.DisburseLoan;
@@ -8,6 +8,7 @@ using CreditSystem.Application.Commands.FailDisbursement;
 using CreditSystem.Application.Commands.PayoffContract;
 using CreditSystem.Application.Commands.RestructureContract;
 using CreditSystem.Application.Queries;
+using CreditSystem.Application.Queries.GetLoanInstallments;
 using CreditSystem.Application.Queries.GetDefaultedLoans;
 using CreditSystem.Application.Queries.GetDelinquentLoans;
 using CreditSystem.Application.Queries.GetLoanSummary;
@@ -52,6 +53,12 @@ public static class LoanContractEndpoints
             .Produces<ProblemDetails>(StatusCodes.Status404NotFound);
 
         // GET /api/loans/{id} - Obtener resumen
+        group.MapGet("/{id:guid}/installments", GetLoanInstallments)
+            .WithName("GetLoanInstallments")
+            .WithSummary("Plan de cuotas del préstamo con el estado y los montos de cada una")
+            .Produces<IReadOnlyList<LoanInstallmentResponse>>(StatusCodes.Status200OK)
+            .Produces(StatusCodes.Status404NotFound);
+
         group.MapGet("/{id:guid}", GetLoanSummary)
             .WithName("GetLoanSummary")
             .WithSummary("Get loan summary by ID")
@@ -138,6 +145,13 @@ public static class LoanContractEndpoints
             .Produces<IReadOnlyList<PendingDisbursementResponse>>(StatusCodes.Status200OK);
 
         // POST /api/loans/{id}/confirm-disbursement - Confirmar desembolso
+        group.MapPut("/{id:guid}/prepayment-recalculation", ChangePrepaymentRecalculation)
+            .WithName("ChangePrepaymentRecalculation")
+            .WithSummary("Choose how the plan is recalculated when the customer pays extra principal (ReduceTerm | ReduceInstallment)")
+            .Produces(StatusCodes.Status204NoContent)
+            .Produces(StatusCodes.Status404NotFound)
+            .Produces(StatusCodes.Status422UnprocessableEntity);
+
         group.MapPost("/{id:guid}/confirm-disbursement", ConfirmDisbursement)
             .WithName("ConfirmDisbursement")
             .WithSummary("Confirm that a loan disbursement was completed")
@@ -642,6 +656,32 @@ public static class LoanContractEndpoints
     {
         var items = await queryService.GetPendingDisbursementsAsync(cancellationToken);
         return Results.Ok(items.Select(PendingDisbursementResponse.FromReadModel).ToList());
+    }
+
+    private static async Task<IResult> GetLoanInstallments(
+        Guid id,
+        [FromServices] IMediator mediator,
+        CancellationToken cancellationToken)
+    {
+        var installments = await mediator.Send(new GetLoanInstallmentsQuery { LoanId = id }, cancellationToken);
+        return installments is null ? Results.NotFound() : Results.Ok(installments);
+    }
+
+    private static async Task<IResult> ChangePrepaymentRecalculation(
+        Guid id,
+        [FromBody] ChangePrepaymentRecalculationRequest request,
+        [FromServices] IMediator mediator,
+        CancellationToken cancellationToken)
+    {
+        var result = await mediator.Send(
+            new ChangePrepaymentRecalculationCommand { LoanId = id, Mode = request.Mode }, cancellationToken);
+
+        return result.Outcome switch
+        {
+            ChangePrepaymentRecalculationOutcome.NotFound => Results.NotFound(result.Message),
+            ChangePrepaymentRecalculationOutcome.NotAllowed => Results.UnprocessableEntity(result.Message),
+            _ => Results.NoContent()
+        };
     }
 
     private static async Task<IResult> ConfirmDisbursement(

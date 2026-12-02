@@ -19,7 +19,7 @@ public class UnderwritingPolicyRepository : IUnderwritingPolicyRepository
         SELECT id, base_interest_rate, auto_default_threshold_days, no_score_behavior,
                shares_multiplier_limit, require_active_membership,
                grace_period_days, penalty_rate, origination_fee_rate,
-               enforce_shares_capacity_limit, max_dti_ratio
+               enforce_shares_capacity_limit, max_dti_ratio, late_fee_amount
         FROM underwriting_policies
         """;
 
@@ -67,6 +67,7 @@ public class UnderwritingPolicyRepository : IUnderwritingPolicyRepository
             (decimal)row.origination_fee_rate,
             (bool)row.enforce_shares_capacity_limit,
             (decimal)row.max_dti_ratio,
+            (decimal)row.late_fee_amount,
             (string)row.id);
     }
 }

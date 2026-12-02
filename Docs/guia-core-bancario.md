@@ -213,6 +213,45 @@ Una cuenta con tarjeta de débito necesita decidir rápido y con consistencia fu
 
 Hoy todo cuelga de `CreditSystem.*`. La estructura objetivo es la de la sección 7. Por ser un cambio arquitectónico, requiere su propia propuesta OpenSpec antes de crear el primer contexto nuevo (Ledger o Deposits).
 
+### D-10. Ciclo de vida de la cartera de crédito
+
+Definido por el negocio el 2026-12-01. Es la clasificación de cada operación; se deriva de eventos y vive en el aggregate (D-00), no en una columna escrita por un job.
+
+| Etapa | Cómo se llega | Criterio |
+|-------|---------------|----------|
+| 1. Vigente | Automática | No tiene obligaciones vencidas |
+| 2. Vencida | Automática | Tiene cuotas pendientes después de su vencimiento |
+| 3. En mora | Automática | Superó los días de gracia establecidos |
+| 4. Cobro administrativo | Por reglas o asignación | Se cumplen criterios de gestión de cobro |
+| 5. Cobro judicial | Por evento o proceso | Existe una gestión judicial formal |
+| 6. Castigada | Por política y aprobación | Cumple criterios contables y de riesgo; es un reconocimiento contable de pérdida y la obligación del deudor no desaparece necesariamente |
+
+Decisiones:
+- **Umbrales configurables por política** (como `GracePeriodDays`), con valores por jurisdicción (D-01). Ningún día fijo en el código.
+- **Intereses en suspenso desde cobro administrativo:** al entrar a la etapa 4 se suspende el devengo del interés corriente. Resuelve C11 para este alcance.
+- **Pagos:** se aceptan siempre, también en cobro judicial y en cartera castigada. En castigada se registran como **recuperación** con evento propio para la contabilidad.
+- **Efectos confirmados como necesarios:** trasladar el crédito a cobro administrativo o judicial, suspender el devengo corriente y excluirlo del reporte de cartera activa.
+- `Default` (90 días) deja de ser una etapa del negocio; se sustituye por las etapas anteriores. Qué hacer con el estado y con los eventos históricos `ContractDefaulted` se decide en la propuesta OpenSpec.
+
+Reglas por etapa (respondidas el 2026-12-01):
+- **Cobro administrativo:** el crédito queda elegible al llegar a N días en mora (umbral por política) y un gestor lo asigna con un comando que registra quién, cuándo y a quién; también puede asignarse antes del umbral. Como hoy no existe el contexto de Cobranza, **se creará en su momento un evento de dominio de Cobranza** que dispare la transición; hasta entonces la etapa 4 queda sin implementar.
+- **Cobro judicial:** lo dispara un evento del proceso judicial formal. Datos obligatorios: número de expediente, despacho o juzgado, fecha de presentación y abogado o gestor responsable.
+- **Castigada:** doble control. Un usuario solicita el castigo y otro, con rol distinto, lo aprueba; ambos quedan en los eventos. Depende de roles (C17) y de Q-11.
+- **Reversión:** de mora se vuelve solo a vigente al cubrir todo lo vencido. Cobro administrativo y judicial requieren un cierre explícito de la gestión (un evento con responsable); el pago no los saca solo. Una cartera castigada no vuelve a vigente.
+
+Valores iniciales de umbrales (días de atraso de la cuota vencida más antigua; dados por el negocio el 2026-12-01, para el homelab y como punto de partida; cada jurisdicción los sobrescribe por política):
+
+| Etapa | Días |
+|-------|------|
+| En mora | 30 |
+| Elegible para cobro administrativo | 60 |
+| Cobro judicial | 90 |
+| Castigo (elegible para solicitar) | 180 |
+
+Por definir: cómo se relacionan estos valores con los 5 días de gracia actuales (cargo fijo e interés moratorio), y si cobro judicial y castigo se vuelven elegibles al llegar a esos días o solo con el evento o la aprobación.
+
+Pendiente de definir (ver Q-14): valores por jurisdicción distintos de los iniciales, qué ocurre con el interés moratorio y los cargos mientras el interés corriente está en suspenso, y la relación con provisiones (C13) y con el reporte de cartera.
+
 ---
 
 ## 4. Diagnóstico del código actual
@@ -258,7 +297,7 @@ Hoy todo cuelga de `CreditSystem.*`. La estructura objetivo es la de la sección
 | C12 | El interés moratorio se calcula sobre el saldo total y no sobre el capital vencido | `Job/PaymentMissedJob.cs:91-98,137` | Devengo moratorio diario sobre el capital vencido, con topes legales |
 | C13 | **Viola D-00.** La clasificación de riesgo hace `UPDATE` directo al read model, sin evento. La provisión no resta garantías. La tabla de categorías está fija en código | `RiskClassificationRepository.cs:18-23`, `RiskClassificationService.cs:10`, `RiskCategoryTable.cs` | Contexto Credit Risk con eventos y estrategia por jurisdicción (D-01) |
 | C14 | La reestructura usa siempre método francés, "cura" la mora de inmediato y no contabiliza la condonación | `LoanContractAggregate.cs:259-280,433-444` | Marca de reestructurado, periodo de cura, eventos `DebtForgiven` e `InterestCapitalized` |
-| C15 | No hay castigo (write-off) ni recuperación | — | Estados `ChargedOff` e `InLegalCollection` |
+| C15 | No hay castigo (write-off) ni recuperación. Tampoco existe hoy la clasificación de cartera (vigente, vencida, mora, cobro administrativo, cobro judicial, castigada, ver Q-14); `Default` es solo una marca de estado | — | Clasificación de cartera como estado del aggregate, con estados `InAdministrativeCollection`, `InLegalCollection` y `ChargedOff`; efectos de cada etapa (ver Q-14) |
 | C16 | Pagos sin deduplicación real; el `PaymentId` es nuevo en cada intento | `ApplyPaymentCommandHandler.cs:47`, `LoanContractEndpoints.cs:317-366` | Referencia externa e idempotencia guardadas en el evento, con índice único transaccional |
 | C17 | **No hay autenticación ni autorización.** El usuario de auditoría viene de la cabecera `X-User-Id`, que se puede falsificar | `Program.cs`, `LoanContractEndpoints.cs:370` | OIDC/JWT + roles + doble control |
 | C18 | Las monedas aceptadas son inconsistentes entre validadores, y la mora tiene `'USD'` fijo | `CreateContractCommandValidator.cs:7`, `SubmitPaymentCommandValidator.cs:10`, `LoanQueryService.cs:267` | Monedas desde el `JurisdictionProfile` / producto |
@@ -497,7 +536,7 @@ Implementado como estrategias por jurisdicción (D-01):
 
 - [ ] C1, C18 y moneda obligatoria en `Money` (`fix-lending-currency-handling`)
 - [ ] C7 y D-08 en su parte mínima: fechas en los eventos, `ApplyEvent` determinista (`deterministic-event-replay`)
-- [ ] C2 y C3: estado por cuota y antigüedad de mora diaria (`installment-level-delinquency`)
+- [~] C2, C3 y C12: estado por cuota, antigüedad diaria de mora e interés moratorio diario sobre capital vencido (`installment-level-delinquency`): dominio, job, proyección (`rm_loan_summaries`, `rm_loan_installments`), recálculo del plan tras abono a capital y migración hechos; pendientes las E2E y la prueba manual desde cero (`Docs/manual-pruebas-postman.md`)
 - [ ] C4, C6, C16: pagos en mora, cancelación atómica, idempotencia de pagos (`payment-channel-hardening`)
 - [x] C8, C13 (violaciones de D-00): el batch enumera desde `event_streams` y el aggregate decide; la clasificación de riesgo se emite como evento; huecos de secuencia en el despachador (`events-as-sole-source-of-truth`)
 - [x] Test de arquitectura de conformidad D-00: reconstruir proyecciones y comparar; ningún handler ni job lee `rm_*` para decidir (`d00-conformance-tests`)
@@ -565,6 +604,7 @@ Implementado como estrategias por jurisdicción (D-01):
 | Q-11 | ¿Doble control? | Pendiente: qué operaciones lo requieren y umbrales por rol |
 | Q-12 | ¿AML? | Pendiente: umbrales de reporte, proveedor de listas, frecuencia de actualización KYC por riesgo |
 | Q-13 | ¿Canales? | Pendiente: ¿cajas y sucursales físicas o solo canales digitales? |
+| Q-14 | ¿Ciclo de vida de la cartera? | **Casi respondida (2026-12-01), ver D-10:** etapas, transiciones, umbrales por política, suspensión del devengo desde cobro administrativo, pagos siempre aceptados, evento de Cobranza futuro, datos del evento judicial, doble control del castigo y reversión por etapa. **Valores iniciales:** mora 30, administrativo 60, judicial 90, castigo 180 días. **Pendiente:** relación con los 5 días de gracia actuales; valores por jurisdicción; tratamiento del interés moratorio y los cargos durante la suspensión; relación con provisiones (C13) y con el reporte de cartera |
 
 ---
 
@@ -574,3 +614,5 @@ Implementado como estrategias por jurisdicción (D-01):
 |-------|--------|
 | 2026-11-14 | Versión inicial: diagnóstico, decisiones D-01 a D-09 a partir de las respuestas del negocio (jurisdicción, tipo de entidad, procesador, capital social, excedentes), roadmap |
 | 2026-11-14 | Nuevo principio rector D-00 (Smart Contract basado en eventos). D-06 revisada: se descarta la tabla `account_balances` como fuente de decisión. D-07: la contabilidad es event-sourced. C8 y C13 marcados como violaciones de D-00. Roadmap ajustado |
+| 2026-12-01 | Nueva pregunta Q-14 (ciclo de vida de la cartera: vigente, vencida, mora, cobro administrativo, cobro judicial, castigada). C15 ampliado. `Default` se aclara como marca de estado sin efectos de separación de cartera |
+| 2026-12-01 | Nueva decisión D-10: ciclo de vida de la cartera, con transiciones, umbrales por política, suspensión del devengo desde cobro administrativo y pagos siempre aceptados |

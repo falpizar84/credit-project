@@ -113,7 +113,10 @@ public class DelinquentLoansProjector : IProjection
         var loan = await _store.GetByIdAsync<LoanSummaryReadModel>(
             "rm_loan_summaries", "loan_id", e.AggregateId, ct);
 
-        if (loan == null || loan.PaymentsMissed == 0)
+        // La mora es una condición vigente: un pago que deja el préstamo sin monto vencido (StatusAfter = Active)
+        // lo saca de la lista; el historial de atrasos vive en rm_loan_summaries. Un pago histórico (sin
+        // StatusAfter) cubría completa la cuota vencida, así que también lo saca.
+        if (loan == null || e.StatusAfter is null or CreditSystem.Domain.Enums.ContractStatus.Active)
         {
             // Ya no es moroso, remover de la lista
             await _store.DeleteAsync("rm_delinquent_loans", "loan_id", e.AggregateId, ct);

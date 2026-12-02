@@ -21,4 +21,7 @@ public record CreateContractCommand : IRequest<CreateContractResponse>
     public string RateType { get; init; } = "Fixed";
     public decimal? Spread { get; init; }
     public string? ReferenceRateId { get; init; }
+
+    /// <summary>Cómo se recalcula el plan al abonar a capital; por defecto reducir plazo.</summary>
+    public PrepaymentRecalculation? PrepaymentRecalculation { get; init; }
 }

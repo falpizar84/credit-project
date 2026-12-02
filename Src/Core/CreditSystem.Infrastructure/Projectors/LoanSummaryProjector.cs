@@ -47,6 +47,15 @@ public class LoanSummaryProjector : IProjection
             case PaymentMissed e:
                 await HandlePaymentMissed(e, ct);
                 break;
+            case PrepaymentRecalculationChanged e:
+                await HandlePrepaymentRecalculationChanged(e, ct);
+                break;
+            case LateFeeCharged e:
+                await HandleLateFeeCharged(e, ct);
+                break;
+            case PenaltyInterestAccrued e:
+                await HandlePenaltyInterestAccrued(e, ct);
+                break;
             case ContractDefaulted e:
                 await HandleContractDefaulted(e, ct);
                 break;
@@ -99,7 +108,8 @@ public class LoanSummaryProjector : IProjection
             UpdatedAt = DateTime.UtcNow,
             RateType = e.RateType.ToString(),
             Spread = e.Spread,
-            ReferenceRateId = e.ReferenceRateId
+            ReferenceRateId = e.ReferenceRateId,
+            PrepaymentRecalculation = (e.PrepaymentRecalculation ?? CreditSystem.Domain.Enums.PrepaymentRecalculation.ReduceTerm).ToString()
         };
 
         await _store.UpsertAsync("rm_loan_summaries", model, "loan_id", ct);
@@ -148,20 +158,30 @@ public class LoanSummaryProjector : IProjection
 
     private async Task HandlePaymentApplied(PaymentApplied e, CancellationToken ct)
     {
+        // Los eventos nuevos traen el estado y los montos resultantes (StatusAfter, OverdueAmountAfter, ...);
+        // los anteriores a installment-level-delinquency pagaban completa la cuota PaymentNumber, así que
+        // un pago de esos saca de mora.
         const string sql = @"
             UPDATE rm_loan_summaries
             SET current_balance = @NewBalance,
                 accrued_interest = accrued_interest - @InterestPaid,
                 accrued_penalty_interest = accrued_penalty_interest - @PenaltyInterestPaid,
                 total_fees = total_fees - @FeesPaid,
-                payments_made = @PaymentNumber,
+                payments_made = CASE WHEN @IsNew THEN @PaymentsMadeAfter ELSE @PaymentNumber END,
+                term_months = COALESCE(@TermMonthsAfter, term_months),
                 last_payment_at = @PaidAt,
                 next_payment_date   = CASE WHEN @HasNext THEN @NextPaymentDate   ELSE next_payment_date   END,
                 next_payment_amount = CASE WHEN @HasNext THEN @NextPaymentAmount ELSE next_payment_amount END,
+                max_days_past_due = GREATEST(max_days_past_due, @DaysPastDue),
+                last_cured_at = CASE WHEN status = 'PastDue' AND @NewStatus = 'Active' THEN @PaidAt ELSE last_cured_at END,
+                overdue_amount = @OverdueAmount,
+                past_due_since = @PastDueSince,
+                status = CASE WHEN status IN ('PastDue', 'Active') THEN @NewStatus ELSE status END,
                 version = @Version,
                 updated_at = @Now
             WHERE loan_id = @LoanId";
 
+        var isNew = e.StatusAfter != null;
         await _store.ExecuteAsync(sql, new
         {
             LoanId = e.AggregateId,
@@ -175,6 +195,13 @@ public class LoanSummaryProjector : IProjection
             PenaltyInterestPaid = e.PenaltyInterestPaid.Amount,
             FeesPaid = e.FeePaid.Amount,
             PaymentNumber = e.PaymentNumber,
+            IsNew = isNew,
+            PaymentsMadeAfter = e.PaymentsMadeAfter ?? e.PaymentNumber,
+            TermMonthsAfter = e.TermMonthsAfter,
+            DaysPastDue = e.DaysPastDue ?? 0,
+            NewStatus = e.StatusAfter?.ToString() ?? "Active",
+            OverdueAmount = e.OverdueAmountAfter ?? 0m,
+            PastDueSince = e.PastDueSinceAfter,
             PaidAt = (e.BusinessDate ?? e.OccurredAt), // del evento, no de la hora de proyección: reconstruir da el mismo valor
             Version = e.Version,
             Now = DateTime.UtcNow
@@ -188,7 +215,11 @@ public class LoanSummaryProjector : IProjection
             SET payments_missed = payments_missed + 1,
                 total_fees = total_fees + @LateFee,
                 accrued_penalty_interest = accrued_penalty_interest + @PenaltyInterestAccrued,
-                status = 'Delinquent',
+                status = 'PastDue',
+                overdue_amount = @OverdueAmount,
+                past_due_since = @PastDueSince,
+                max_days_past_due = GREATEST(max_days_past_due, @DaysOverdue),
+                last_past_due_at = @MissedAt,
                 version = @Version,
                 updated_at = @Now
             WHERE loan_id = @LoanId";
@@ -198,6 +229,73 @@ public class LoanSummaryProjector : IProjection
             LoanId = e.AggregateId,
             LateFee = e.LateFeeApplied.Amount,
             PenaltyInterestAccrued = e.PenaltyInterestAccrued.Amount,
+            // Evento histórico: la cuota y sus cargos eran lo vencido.
+            OverdueAmount = e.OverdueAmountAfter ?? (e.AmountDue.Amount + e.LateFeeApplied.Amount + e.PenaltyInterestAccrued.Amount),
+            PastDueSince = e.PastDueSinceAfter ?? e.DueDate,
+            DaysOverdue = e.DaysOverdue,
+            MissedAt = (e.BusinessDate ?? e.OccurredAt),
+            Version = e.Version,
+            Now = DateTime.UtcNow
+        }, ct);
+    }
+
+    private async Task HandlePrepaymentRecalculationChanged(PrepaymentRecalculationChanged e, CancellationToken ct)
+    {
+        const string sql = @"
+            UPDATE rm_loan_summaries
+            SET prepayment_recalculation = @Mode,
+                version = @Version,
+                updated_at = @Now
+            WHERE loan_id = @LoanId";
+
+        await _store.ExecuteAsync(sql, new
+        {
+            LoanId = e.AggregateId,
+            Mode = e.New.ToString(),
+            Version = e.Version,
+            Now = DateTime.UtcNow
+        }, ct);
+    }
+
+    private async Task HandleLateFeeCharged(LateFeeCharged e, CancellationToken ct)
+    {
+        const string sql = @"
+            UPDATE rm_loan_summaries
+            SET total_fees = total_fees + @Amount,
+                overdue_amount = @OverdueAmount,
+                past_due_since = @PastDueSince,
+                version = @Version,
+                updated_at = @Now
+            WHERE loan_id = @LoanId";
+
+        await _store.ExecuteAsync(sql, new
+        {
+            LoanId = e.AggregateId,
+            Amount = e.Amount.Amount,
+            OverdueAmount = e.OverdueAmountAfter ?? 0m,
+            PastDueSince = e.PastDueSinceAfter,
+            Version = e.Version,
+            Now = DateTime.UtcNow
+        }, ct);
+    }
+
+    private async Task HandlePenaltyInterestAccrued(PenaltyInterestAccrued e, CancellationToken ct)
+    {
+        const string sql = @"
+            UPDATE rm_loan_summaries
+            SET accrued_penalty_interest = accrued_penalty_interest + @Amount,
+                overdue_amount = @OverdueAmount,
+                past_due_since = @PastDueSince,
+                version = @Version,
+                updated_at = @Now
+            WHERE loan_id = @LoanId";
+
+        await _store.ExecuteAsync(sql, new
+        {
+            LoanId = e.AggregateId,
+            Amount = e.Amount.Amount,
+            OverdueAmount = e.OverdueAmountAfter ?? 0m,
+            PastDueSince = e.PastDueSinceAfter,
             Version = e.Version,
             Now = DateTime.UtcNow
         }, ct);
@@ -259,6 +357,8 @@ public class LoanSummaryProjector : IProjection
             term_months = @NewTermMonths,
             current_balance = current_balance - @ForgiveAmount,
             payments_missed = 0,
+            overdue_amount = 0,
+            past_due_since = NULL,
             next_payment_date = @NextPaymentDate,
             next_payment_amount = @NextPaymentAmount,
             version = @Version,

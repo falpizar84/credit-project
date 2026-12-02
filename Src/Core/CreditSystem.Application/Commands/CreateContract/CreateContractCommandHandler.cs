@@ -211,7 +211,8 @@ public class CreateContractCommandHandler : IRequestHandler<CreateContractComman
             },
             originationFee: originationFee,
             productId: request.ProductId,
-            businessDate: businessDate
+            businessDate: businessDate,
+            prepaymentRecalculation: request.PrepaymentRecalculation
         );
 
         await _repository.SaveAsync(aggregate, cancellationToken);

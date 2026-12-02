@@ -41,3 +41,9 @@ public record PendingDisbursementResponse
         UpdatedAt = m.UpdatedAt
     };
 }
+
+public record ChangePrepaymentRecalculationRequest
+{
+    /// <summary>ReduceTerm (misma cuota, menos cuotas) o ReduceInstallment (mismo plazo, cuota menor).</summary>
+    public CreditSystem.Domain.Enums.PrepaymentRecalculation Mode { get; init; }
+}

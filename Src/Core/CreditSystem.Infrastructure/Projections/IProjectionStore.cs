@@ -10,4 +10,5 @@ public interface IProjectionStore
     Task DeleteAsync(string tableName, string keyColumn, object keyValue, CancellationToken ct = default);
     Task<T?> GetByIdAsync<T>(string tableName, string keyColumn, object keyValue, CancellationToken ct = default);
     Task ExecuteAsync(string sql, object? parameters = null, CancellationToken ct = default);
+    Task<IReadOnlyList<T>> QueryAsync<T>(string sql, object? parameters = null, CancellationToken ct = default);
 }

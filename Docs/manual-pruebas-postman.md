@@ -1,86 +1,276 @@
 # Manual de pruebas manuales (Postman)
 
-Equivalente manual de las E2E de xUnit (que escriben directo en la base, sin HTTP). Sirve para validar D-00, la fecha contable y el flujo de préstamos y revolventes contra una API local.
+Este manual te lleva, día por día, por la vida de cuatro préstamos: se crean, se devengan intereses, se pagan (bien, a medias, tarde o nunca), caen en mora, salen de ella o terminan en incumplimiento. Sirve para comprobar a mano, con Postman y la base de datos, que el sistema se comporta como dice la guía del proyecto.
 
-> Documento vivo: cada corrección o hallazgo se agrega al **Registro de correcciones** del final y se aplica en el paso afectado.
+> Documento vivo: cada hallazgo o corrección se anota al final, en el **Registro de correcciones**, y se aplica en el paso que corresponda.
 
-## Cómo verificar (léelo primero)
+## Cómo funciona este manual
 
-Cada paso trae un bloque **Verifica en la base**. Conéctate con DataGrip a la base `credit` del homelab y usa las consultas Q1–Q10 de abajo, cambiando `<loanId>` por el id real. La regla de fondo es D-00:
+- **Se lee y se hace de arriba abajo.** Cada día de prueba es un bloque con tres partes: *qué haces* (en Postman), *qué deberías ver* y, cuando hace falta, *cómo confirmarlo en la base*.
+- **Casi todo se comprueba en Postman**, con dos consultas (`GET`): el resumen del préstamo y el detalle de sus cuotas. La base de datos se usa solo para mirar los eventos, que son la fuente de la verdad.
+- **El sistema tiene su propio calendario.** No usa el reloj del ordenador, sino una *fecha contable* que **solo avanza cuando tú lo pides**. Así puedes probar en minutos lo que en la vida real tomaría meses. Esa fecha **no se puede devolver**: si te equivocas, hay que limpiar y empezar otra vez (ver «Antes de empezar»).
+- **Las proyecciones llegan con retraso.** Cuando haces algo, los eventos se guardan al instante, pero las consultas (`GET`) leen tablas que se actualizan unos 5 segundos después. Espera ~6 segundos antes de consultar.
 
-1. **Primero los eventos** (`stored_events`, `event_streams`): aparecen en cuanto la API responde. Son la verdad.
-2. **Después las proyecciones** (`rm_*`): aparecen ~6 s más tarde, cuando el despachador las alcanza. Si pasados ~15 s no están, hay un problema de proyección: revisa `projection_failures` y Q6.
-3. **Las dos deben contar la misma historia.** Si los eventos dicen una cosa y el `rm_*` otra, el error está en el proyector.
-4. Cada evento nuevo debe traer **`fecha_contable`** (`event_data->>'businessDate'`) distinta de la **hora real** (`occurred_at`) cuando has avanzado la fecha. Los eventos viejos no la traen (ese es el respaldo histórico).
+## Antes de empezar
 
-### Consultas reutilizables
+1. **Limpia los datos de prueba** (solo si quieres empezar de cero; ya está hecho el 2026-11-24): `Scripts/reset-homelab-test-data.sh --yes`. Hace un respaldo, borra préstamos, eventos y proyecciones y conserva productos, políticas, clientes y socios.
+2. **Reinicia la API** con el código nuevo (`dotnet run --project Src/Core/CreditSystem.Api/CreditSystem.Api.csproj`). Apunta a la base `credit` del homelab y tiene la fecha contable en modo manual.
+3. **Configura el cobro por mora.** Por defecto la política no cobra nada por atraso, y entonces no verías ningún cargo. Ejecuta esto en la base `credit` (ya está aplicado el 2026-11-24; la tasa es anual en %):
+   ```sql
+   update underwriting_policies set penalty_rate = 36, late_fee_amount = 500 where id = 'default';
+   ```
+   Con esto, el atraso cobra un cargo fijo de 500 por cuota y un interés moratorio de 36 % anual sobre lo vencido, después de 5 días de gracia. A los 90 días de atraso el préstamo pasa a incumplimiento (*default*).
+4. **Variables de Postman:** `baseUrl` = `http://localhost:5048/api/v1`; `customerId` = `a1b2c3d4-0000-0000-0000-000000000001` (María González, socia activa); `productId` = `60e5b95c-d6af-49cf-b0d0-4d777dbcc359` (Microcrédito). Además tendrás cuatro variables para los ids de los préstamos: `idPuntual`, `idParcial`, `idMoroso`, `idIncumplido`.
+5. **Confirma la fecha contable:** `GET {{baseUrl}}/admin/business-date`. Este manual supone que hoy es **24 de noviembre de 2026**. Si tu fecha es otra, las fechas de abajo cambian pero la lógica es la misma: calcula cada una sumando los mismos días.
 
-**Q1. Línea de tiempo de un préstamo o línea revolvente** (la consulta más importante)
-```sql
-select version, event_type, occurred_at as hora_real,
-       event_data->>'businessDate' as fecha_contable
-from stored_events where stream_id = '<loanId>' order by version;
+## Los cuatro préstamos
+
+Los cuatro son de 100,000 colones a 12 meses (método francés). Cada uno prueba una cosa:
+
+| Nombre | Qué prueba | Qué le hacemos |
+|---|---|---|
+| **Puntual** | Pagos al día y abono a capital reduciendo el plazo | Paga cada cuota completa; en la segunda paga 20,000 de más |
+| **Parcial** | Pago en dos partes y abono a capital reduciendo la cuota | Se crea con la opción de reducir la cuota; paga la primera cuota en dos partes; en la segunda paga 20,000 de más |
+| **Moroso** | Mora, cargos y salida de mora | No paga la primera cuota; después paga una parte y luego todo lo vencido |
+| **Incumplido** | Incumplimiento por antigüedad | Nunca paga |
+
+Estas son las fechas contables por las que vamos a pasar (la primera cuota vence un mes después de crear el préstamo):
+
+| Fecha | Qué pasa ese día |
+|---|---|
+| 24-nov-2026 | Se crean y desembolsan los cuatro préstamos |
+| 25-nov-2026 | Primer devengo de interés |
+| 23-dic-2026 | Parcial paga la mitad de su primera cuota |
+| 24-dic-2026 | Vence la primera cuota. Puntual la paga completa; Parcial paga el resto |
+| 25-dic-2026 | Moroso e Incumplido quedan en mora |
+| 3-ene-2027 | Ya pasó la gracia: aparecen cargos. Moroso paga una parte y luego todo lo vencido |
+| 24-ene-2027 | Vence la segunda cuota. Puntual y Parcial pagan 20,000 de más |
+| 3-abr-2027 | Incumplido pasa a *default* |
+| (cualquiera) | Riesgo, reconstrucción de proyecciones, cancelación total |
+
+### La rutina de cada día
+
+Cada día de prueba empieza igual, y **siempre en este orden** (el interés que se cobra en un pago es el devengado, así que hay que devengar antes de pagar):
+
+1. **Avanzar la fecha:** `POST {{baseUrl}}/admin/business-date/advance` con `{ "toDate": "AAAA-MM-DD", "reason": "prueba" }`. Solo hacia adelante: la misma fecha o una anterior da error 400.
+2. **Devengar interés de todos los préstamos:** `POST {{baseUrl}}/admin/jobs/interest-accrual`.
+3. **Desde el 25-dic, revisar atrasos:** `POST {{baseUrl}}/admin/jobs/payment-missed`.
+
+Si saltas muchos días de una vez, los procesos se ponen al día en una sola corrida; no hace falta avanzar día por día.
+
+## Paso a paso
+
+### Día 1 — 24 de noviembre de 2026: crear los préstamos
+
+**Qué haces**
+
+Vas a crear **cuatro préstamos idénticos** y a desembolsarlos. Los nombres (Puntual, Parcial, Moroso, Incumplido) son solo etiquetas para que sepas, en los días siguientes, cuál vas a pagar y cuál no. Ahora los cuatro se crean igual.
+
+**A. Crear un préstamo.** `POST {{baseUrl}}/loans` con este cuerpo:
+```json
+{ "externalCustomerId": "{{customerId}}", "productId": "{{productId}}",
+  "amount": 100000, "currency": "CRC", "termMonths": 12,
+  "amortizationMethod": "French", "rateType": "Fixed" }
 ```
+Responde 201 y trae el id del préstamo. Cópialo a la variable de Postman que corresponde. Repite esto **cuatro veces**, en este orden:
 
-**Q2. Versión del stream coherente con sus eventos** (`version_stream` debe ser igual a `ultima_version`)
+| Vez | Se llamará | Variable donde guardas el id | Cuerpo |
+|---|---|---|---|
+| 1 | Puntual | `idPuntual` | el de arriba |
+| 2 | Parcial | `idParcial` | el de arriba **más** el campo `"prepaymentRecalculation": "ReduceInstallment"` (es lo único distinto: cambia cómo se recalcula el plan al abonar de más; se usa en el Día 8) |
+| 3 | Moroso | `idMoroso` | el de arriba |
+| 4 | Incumplido | `idIncumplido` | el de arriba |
+
+Si haces `GET /loans/{id}` de inmediato y da 404, es normal: espera unos segundos.
+
+**B. Desembolsar cada uno** (los cuatro, dos llamadas por préstamo):
+1. `POST {{baseUrl}}/loans/<id>/disburse` con `{ "disbursementMethod": "WIRE", "destinationAccount": "CR0000000001" }`. Queda en `Disbursing` (el desembolso está instruido, falta confirmarlo).
+2. `POST {{baseUrl}}/loans/<id>/confirm-disbursement` con `{ "confirmedBy": "tester" }`. Pasa a `Active`.
+
+Haz primero A y B con Puntual, y recién después crea los demás. Así Puntual ya está activo cuando creas los otros, y verás que a los otros tres se les suma un punto a la tasa (regla de préstamos activos).
+
+**Qué deberías ver** (espera ~6 s y haz `GET {{baseUrl}}/loans/{id}` de cada uno)
+
+- Los cuatro en estado `Active`, con `principal` y `currentBalance` de 100,000 y `paymentsMade` en 0.
+- La tasa de interés (`interestRate`) de Parcial, Moroso e Incumplido es **un punto mayor** que la de Puntual. Es la regla de préstamos activos: si el cliente ya tiene un préstamo activo, el nuevo lleva un punto más. Nunca rechaza el préstamo, solo sube la tasa.
+- `prepaymentRecalculation` es `ReduceInstallment` en Parcial y `ReduceTerm` en los otros.
+- `GET {{baseUrl}}/loans/{id}/installments` muestra las 12 cuotas en estado `Pending`. Anota la fecha y el monto de la primera cuota de cada préstamo: deberían ser 24-dic-2026 (y el monto cambia entre Puntual y los demás por la diferencia de tasa).
+
+**Cómo confirmarlo en la base** (pega el id del préstamo):
 ```sql
-select s.stream_type, s.version as version_stream, max(e.version) as ultima_version, count(*) as eventos
-from event_streams s join stored_events e on e.stream_id = s.stream_id
-where s.stream_id = '<loanId>' group by s.stream_type, s.version;
+select version, event_type, event_data->>'businessDate' as fecha_contable
+from stored_events where stream_id = '<id del préstamo>' order by version;
 ```
+Debes ver cuatro eventos, en este orden: `ContractCreated`, `ContractApproved`, `LoanDisbursed`, `DisbursementConfirmed`. Todos llevan la fecha contable 2026-11-24.
 
-**Q3. Resumen proyectado del préstamo**
-```sql
-select status, principal, current_balance, accrued_interest, accrued_penalty_interest, total_fees,
-       payments_made, payments_missed, next_payment_date, next_payment_amount, disbursed_at,
-       last_payment_at, last_interest_accrual_date, defaulted_at, risk_category, version
-from rm_loan_summaries where loan_id = '<loanId>';
-```
+### Día 2 — 25 de noviembre: el primer interés
 
-**Q4. Historial de pagos proyectado**
-```sql
-select payment_number, payment_date, total_amount, principal_paid, interest_paid, fees_paid,
-       balance_after, payment_method, status, social_capital_contributed
-from rm_payment_history where loan_id = '<loanId>' order by payment_number;
-```
+**Qué haces**
 
-**Q5. Outbox del préstamo** (un registro por evento publicado)
-```sql
-select o.destination, o.status, count(*)
-from event_outbox o join stored_events e on e.id = o.event_id
-where e.stream_id = '<loanId>' group by 1, 2;
-```
+1. Antes de avanzar la fecha, prueba el endpoint de un solo préstamo: `POST {{baseUrl}}/admin/loans/{{idPuntual}}/accrue-interest`. Debe responder `skipped: true` (hoy no hay nada que devengar: es el mismo día del desembolso).
+2. Haz la rutina con la fecha **2026-11-25** (solo los pasos 1 y 2). Cada paso se llama **una sola vez**: el primero mueve la fecha de todo el sistema y el segundo devenga a los cuatro préstamos a la vez.
+3. Repite `POST .../admin/loans/{{idPuntual}}/accrue-interest`. Debe responder `skipped: true` otra vez, porque ya se devengó ese día.
 
-**Q6. Las proyecciones están al día** (cada `last_sequence` debe igualar `max_sequence`)
+**Qué deberías ver**
+
+- `GET /loans/{id}`: `accruedInterest` es el interés de un día (aproximadamente 100,000 × tasa ÷ 365).
+- En la base, cada préstamo tiene **un solo** `InterestAccrued` nuevo con fecha contable 2026-11-25. Repetir el devengo no crea más eventos.
+
+### Día 3 — 23 de diciembre: Parcial paga la mitad de su cuota
+
+**Qué haces**
+
+1. Rutina con la fecha **2026-12-23** (pasos 1 y 2). El devengo cubre de una sola vez todos los días desde el 25-nov.
+2. Mira la primera cuota de Parcial: `GET {{baseUrl}}/loans/{{idParcial}}/installments`. El campo `pending` es lo que falta pagar de esa cuota.
+3. Paga la **mitad** de ese monto: `POST {{baseUrl}}/loans/{{idParcial}}/payments`
+   ```json
+   { "amount": <la mitad de pending>, "currency": "CRC", "paymentMethod": "ACH", "referenceNumber": "PARCIAL-1" }
+   ```
+   Métodos válidos: `ACH`, `Wire`, `Check`, `Card`, `Cash`. Debe responder 200.
+
+**Qué deberías ver**
+
+- Las cuotas de Parcial: la primera queda en `Partial` (se ve lo pagado y lo que falta); las demás siguen `Pending`.
+- `GET /loans/{idParcial}`: `paymentsMade` sigue en **0**. Un pago menor que la cuota no la da por pagada.
+- Estado del préstamo `Active`.
+
+### Día 4 — 24 de diciembre: vence la primera cuota
+
+**Qué haces**
+
+1. Rutina con la fecha **2026-12-24** (pasos 1 y 2).
+2. **Puntual** paga su primera cuota exacta: consulta `GET .../loans/{{idPuntual}}/installments`, toma el `pending` de la cuota 1 y paga ese monto (`referenceNumber`: `PUNTUAL-1`).
+3. **Parcial** paga lo que falta: el nuevo `pending` de su cuota 1 (`referenceNumber`: `PARCIAL-2`).
+4. Moroso e Incumplido **no pagan**.
+
+**Qué deberías ver**
+
+- Puntual y Parcial: cuota 1 en `Paid`, `paymentsMade` = 1, estado `Active`. Parcial tiene ahora dos pagos.
+- `GET {{baseUrl}}/loans/{{idPuntual}}/payments` muestra el pago con la **fecha contable** (24-dic), no la fecha real de hoy, y cómo se repartió: primero comisiones, luego interés, luego capital.
+- `nextPaymentDate` apunta a la cuota 2 (24-ene-2027).
+- Moroso e Incumplido siguen `Active`: la cuota vence hoy, y se considera atrasada desde el día siguiente.
+
+### Día 5 — 25 de diciembre: entran en mora
+
+Una cuota que llega al día siguiente de su vencimiento sin estar pagada completa queda **vencida**, y el préstamo pasa a `PastDue` (en mora). Los cargos todavía no se cobran: hay 5 días de gracia.
+
+**Qué haces**
+
+1. Rutina completa (los tres pasos) con la fecha **2026-12-25**.
+2. Repite `POST .../admin/jobs/payment-missed` el mismo día: no debe cambiar nada.
+
+**Qué deberías ver**
+
+- `GET /loans/{idMoroso}` y `GET /loans/{idIncumplido}`: estado **`PastDue`**, `paymentsMissed` = 1, `overdueAmount` igual a la cuota 1 sin pagar, `pastDueSince` = 2026-12-24. `totalFees` sigue en 0 (aún no hay cargos).
+- Las cuotas de esos dos: la cuota 1 en `PastDue`.
+- Puntual y Parcial siguen `Active`.
+- `GET {{baseUrl}}/delinquent-loans` (la lista de morosos) muestra a Moroso e Incumplido y no a los otros dos.
+- En la base, cada moroso tiene un evento `PaymentMissed` (sin cargos). El segundo `payment-missed` del día no agregó nada.
+
+### Día 6 — 3 de enero de 2027: terminó la gracia, aparecen los cargos
+
+**Qué haces**
+
+1. Rutina completa con la fecha **2027-01-03**.
+
+**Qué deberías ver**
+
+- En Moroso e Incumplido: `totalFees` = 500 (el cargo fijo, una sola vez por cuota) y `overdueAmount` mayor que antes: ahora incluye la cuota, el cargo fijo y el interés moratorio.
+- En el detalle de cuotas, la cuota 1 muestra `lateFeePending` y `penaltyInterestPending` con valores.
+- El interés moratorio se calcula **por cada día posterior a la gracia** (del 29-dic al 3-ene), pero como saltaste varios días en una sola corrida se registra en **un solo evento** que cubre todo ese periodo.
+- El interés normal también sigue corriendo en mora.
+- En la base, cada moroso tiene un `LateFeeCharged` y un `PenaltyInterestAccrued` (con `periodStart` = 2026-12-29 y `periodEnd` = 2027-01-03; su monto es el capital vencido × 36 % ÷ 365 × los días del periodo). Si corrieras los procesos día por día habría un evento por día. Repetir los procesos el mismo día no agrega eventos.
+- Puntual y Parcial siguen sin cargos.
+
+### Día 7 — 3 de enero: Moroso paga una parte y luego todo lo vencido
+
+Es el mismo día contable: no hace falta avanzar la fecha.
+
+**Qué haces**
+
+1. Anota el `overdueAmount` actual de Moroso (`GET /loans/{idMoroso}`).
+2. Paga **la mitad**: `POST {{baseUrl}}/loans/{{idMoroso}}/payments` con `referenceNumber` `MOROSO-1`.
+3. Consulta de nuevo. Después paga **todo el `overdueAmount` que quede** (`MOROSO-2`).
+
+**Qué deberías ver**
+
+- Después del pago parcial: Moroso **sigue** `PastDue`, y `overdueAmount` bajó. El pago se aplicó a la cuota vencida más antigua en este orden: cargo fijo, interés moratorio, interés de la cuota y capital. La cuota 1 queda `Partial`.
+- Después de pagar todo lo vencido: Moroso vuelve a **`Active`**, `overdueAmount` = 0, `pastDueSince` vacío y `lastCuredAt` = 2027-01-03. `paymentsMissed` **no baja** (es historial) y `maxDaysPastDue` conserva el máximo.
+- Ya no aparece en la lista de morosos.
+- Si pagas de más, lo que sobra reduce el capital.
+
+### Día 8 — 24 de enero de 2027: abono a capital
+
+Cuando un pago cubre la cuota y todo lo vencido y todavía sobra dinero, lo que sobra **reduce el capital** y el plan de cuotas se recalcula en ese mismo pago. Cómo se recalcula depende de cada préstamo:
+
+- **Reducir plazo** (Puntual, por defecto): la cuota se mantiene y se eliminan las últimas cuotas. El plazo baja solo si el sobrante alcanza para quitar cuotas completas; con un sobrante pequeño el plazo sigue igual y solo se achica la última cuota.
+- **Reducir cuota** (Parcial): el plazo se mantiene y baja el monto de todas las cuotas que faltan.
+
+**Qué haces**
+
+1. **Antes de pagar**, guarda el detalle de cuotas de Puntual y de Parcial (`GET .../installments`): es tu «antes».
+2. Rutina con la fecha **2027-01-24** (pasos 1 y 2).
+3. Puntual y Parcial pagan cada uno la cuota 2 **más 20,000** (toma el `pending` de la cuota 2 y súmale 20,000; referencias `PUNTUAL-2` y `PARCIAL-3`).
+
+**Qué deberías ver**
+
+- En ambos, el pago aplica la cuota 2 y los 20,000 restantes van a capital (`currentBalance` baja por el capital pagado más 20,000).
+- **Puntual:** `termMonths` baja de 12; las cuotas que quedan conservan el monto y la última es menor.
+- **Parcial:** `termMonths` sigue en 12 y **todas** las cuotas restantes bajan de monto (compáralas con tu «antes»).
+- En la base, el evento `PaymentApplied` de ese pago trae `excessToPrincipal` cercano a 20,000 y la lista `recalculatedEntries` con las cuotas nuevas. Un pago de exactamente la cuota no trae esa lista.
+  ```sql
+  select version, event_data->>'excessToPrincipal' as sobrante, event_data->>'termMonthsAfter' as plazo_despues,
+         event_data->>'nextPaymentAmount' as proxima_cuota
+  from stored_events where stream_id = '<id del préstamo>' and event_type = 'PaymentApplied' order by version;
+  ```
+- Si quieres cambiar la opción de un préstamo: `PUT {{baseUrl}}/loans/{id}/prepayment-recalculation` con `{ "mode": "ReduceInstallment" }` (o `ReduceTerm`). Responde 204; 404 si no existe; 422 si el préstamo no está activo ni en mora.
+
+### Día 9 — 3 de abril de 2027: incumplimiento
+
+**Qué haces**
+
+1. Rutina completa con la fecha **2027-04-03** (son unos 100 días después del primer vencimiento).
+
+**Qué deberías ver**
+
+- **Incumplido** pasa a **`Default`**: cumplió más de 90 días de atraso desde su cuota vencida más antigua (el umbral de la política). En la base tiene un evento `ContractDefaulted`. Ojo: hoy `Default` es solo una marca de estado. Todavía no separa la cartera (no pasa a cobro administrativo o judicial, no suspende el interés corriente ni sale del reporte de cartera activa); esas etapas están pendientes (pregunta Q-14 de la guía).
+- Puntual, Parcial y Moroso también aparecen en mora (`PastDue`), porque en estos 70 días no pagaron las cuotas siguientes. Es lo esperado, y ninguno llega a *default* porque su cuota vencida más antigua es de menos de 90 días.
+
+> Esta expectativa se dedujo del código y no se ha visto en una corrida real: si no cuadra, anótalo.
+
+### Día 10 — cualquier fecha: cierre
+
+- **Riesgo.** `GET {{baseUrl}}/loans/risk-summary` responde 200. La categoría de riesgo la cambia un proceso diario programado a las 02:00 UTC (`Jobs:RiskClassification:RunTime`); no hay endpoint para correrlo a mano, así que para probarlo cambia esa hora en `appsettings.Development.json` a unos minutos adelante y reinicia la API. También puedes reclasificar a mano con `PUT {{baseUrl}}/loans/{id}/risk-category`. Debe quedar un evento `LoanRiskCategoryChanged` y `riskCategory` actualizado en el préstamo.
+- **Cancelación total.** `POST {{baseUrl}}/loans/{{idPuntual}}/payoff` con `{ "paymentMethod": "ACH" }`. Aunque esté en mora, incluye los cargos. Debe quedar `PaidOff` con saldo 0.
+- **Reconstruir las proyecciones** (siguiente sección).
+
+## Prueba aparte: reconstruir las proyecciones no cambia nada
+
+Las tablas de consulta (`rm_*`) son una copia derivada de los eventos y se pueden borrar y reconstruir. Aquí compruebas que, reconstruidas, quedan **exactamente iguales**.
+
+1. Guarda `GET /loans/{id}` y `GET /loans/{id}/payments` de uno de los préstamos.
+2. `POST {{baseUrl}}/admin/projection/rebuild` (200).
+3. Espera unos 10 segundos y repite las dos consultas.
+
+Debes ver los mismos datos. `GET {{baseUrl}}/admin/projection/failures` debe devolver una lista vacía, y la cantidad de eventos en la base no cambia (el rebuild nunca los toca). Para confirmar que las proyecciones están al día:
 ```sql
 select p.projector_name, p.last_sequence, (select max(sequence) from stored_events) as max_sequence
 from projection_checkpoints p order by 1;
-select count(*) as fallos_sin_resolver from projection_failures where resolved = false;
 ```
+Cada `last_sequence` debe ser igual a `max_sequence`.
 
-**Q7. Historia de la fecha contable**
+## Prueba aparte: crédito revolvente
+
+Los jobs revolventes no se han medido ni ejercitado con datos reales; este flujo los cubre, con fechas contables.
+
+Para verificar cada paso usa estas dos consultas (cambia `<creditId>` por el id de la línea):
+
+Eventos de la línea:
 ```sql
-select e.version, e.event_type, e.occurred_at as hora_real,
-       e.event_data->>'previousDate' as desde, coalesce(e.event_data->>'newDate', e.event_data->>'date') as fecha,
-       e.event_data->>'advancedBy' as por, e.event_data->>'reason' as motivo
-from stored_events e join event_streams s on s.stream_id = e.stream_id
-where s.stream_type = 'BusinessDay' order by e.version;
+select version, event_type, event_data->>'businessDate' as fecha_contable
+from stored_events where stream_id = '<creditId>' order by version;
 ```
-
-**Q8. Morosos y desembolsos pendientes**
-```sql
-select loan_id, days_overdue, payments_missed, current_balance, total_owed, collection_status from rm_delinquent_loans;
-select loan_id, status, disbursement_method, disbursement_instructed_at from rm_pending_disbursements;
-```
-
-**Q9. Portafolio agregado**
-```sql
-select total_loans, active_loans, delinquent_loans, defaulted_loans, paid_off_loans,
-       total_principal, total_outstanding, total_interest_accrued, total_collected_principal,
-       total_collected_interest from rm_loan_portfolio;
-```
-
-**Q10. Línea revolvente proyectada**
+Estado proyectado (resumen, movimientos y estados de cuenta):
 ```sql
 select status, credit_limit, current_balance, available_credit, accrued_interest, pending_fees,
        last_statement_date, next_statement_date, payment_due_date, current_minimum_payment,
@@ -92,186 +282,8 @@ select statement_date, due_date, previous_balance, purchases, payments, interest
 from rm_revolving_statements where credit_line_id = '<creditId>' order by statement_date;
 ```
 
-## Preparación
+En los pasos, «los eventos» es la primera consulta y «el resumen» la segunda.
 
-- **API local:** `dotnet run --project Src/Core/CreditSystem.Api/CreditSystem.Api.csproj`. Con `appsettings.Development.json` apunta al homelab (`credit`): lo que crees es dato real de desarrollo.
-- **Respaldo previo (recomendado):** `Scripts/backup-homelab-db.sh`.
-- **Variables de Postman:**
-
-| Variable | Valor |
-|---|---|
-| `baseUrl` | `http://localhost:5048/api/v1` |
-| `customerId` | `a1b2c3d4-0000-0000-0000-000000000001` (María González, socia activa) |
-| `productId` | `60e5b95c-d6af-49cf-b0d0-4d777dbcc359` (Microcrédito: 10 000–500 000 CRC, 1–24 meses) |
-| `loanId`, `creditId` | se llenan con las respuestas |
-
-- **Tiempo:** el despachador de proyecciones corre cada 5 s. Tras cada comando espera ~6 s antes de un `GET` o de consultar un `rm_*`.
-- **Estado inicial esperado de la base** (limpiada el 2026-11-16): `stored_events`, `event_streams` y todos los `rm_*` en 0; catálogos presentes (`credit_products` 6, `underwriting_policies` 1, `reference_rates` 1); 8 clientes y 1 socio.
-
-  Confírmalo antes de empezar:
-  ```sql
-  select (select count(*) from stored_events) as eventos, (select count(*) from event_streams) as streams,
-         (select count(*) from rm_loan_summaries) as resumenes, (select count(*) from credit_products) as productos;
-  ```
-
-## Fecha contable (business-date)
-
-La fecha de negocio ya **no** es el reloj del servidor: es la fecha contable, un stream de eventos `BusinessDay`. Los jobs, los comandos y los endpoints `accrue-interest` deciden con ella.
-
-- `GET {{baseUrl}}/admin/business-date` → fecha vigente, modo de avance (`Manual` o `FollowSystemClock`), hora de corte y último avance.
-- `POST {{baseUrl}}/admin/business-date/advance` → `{ "toDate": "2026-12-16", "reason": "prueba de devengo" }`. Solo hacia adelante; la misma fecha o una anterior da 400. Se puede saltar varios días de una vez.
-- **Modos:** en ambos puedes avanzar a mano. En `FollowSystemClock` (por defecto, transitorio hasta el cierre diario) un worker solo avanza la fecha cuando el reloj real la supera: nunca la retrocede ni pisa una fecha que adelantaste. Para pruebas está `BusinessDate:AdvanceMode = Manual` en `appsettings.Development.json`, así el reloj real no mueve la fecha.
-- Las fechas son por día: el corte es medianoche de Costa Rica (UTC-6), configurable con `BusinessDate:CutoffUtcOffsetHours`.
-- Las fechas contables avanzadas **no se pueden revertir**. Haz el respaldo (`Scripts/backup-homelab-db.sh`) antes de saltar muchos días.
-
-**Verifica en la base (después del primer `GET` y de cada avance):** Q7.
-| Tabla | Qué debe verse |
-|---|---|
-| `event_streams` | Una sola fila con `stream_type = 'BusinessDay'` (la crea el primer `GET` o el primer comando). |
-| `stored_events` (Q7) | v1 `BusinessDayOpened` con la fecha de hoy en Costa Rica. Cada avance añade un `BusinessDateAdvanced` con `desde` = fecha anterior, `fecha` = la nueva, `por` = quien llamó (`admin` o el header `X-User-Id`) y el `motivo`. |
-| Avance rechazado (fecha igual o anterior) | No se añade ningún evento: el conteo de Q7 no cambia y la API responde 400. |
-
-## Flujo A: préstamo
-
-> Notación: **D0** es la fecha contable el día en que creas el contrato. El calendario de pagos arranca en D0 y la primera cuota vence un mes después (C19 de la guía: aún no arranca en el desembolso). Consulta las cuotas con `GET {{baseUrl}}/loans/{{loanId}}/documents/amortization-table`.
-
-**A1. Crear contrato** `POST {{baseUrl}}/loans`
-```json
-{ "externalCustomerId": "{{customerId}}", "productId": "{{productId}}",
-  "amount": 100000, "currency": "CRC", "termMonths": 12,
-  "amortizationMethod": "French", "rateType": "Fixed" }
-```
-- Esperado: 201. Guarda el id como `loanId`. Si lo rechaza, el cuerpo trae la regla (score, DTI, monto, préstamos activos).
-- Prueba D-00: `GET /loans/{{loanId}}` justo después puede dar 404 ~5 s y luego aparece. Es correcto: el comando no depende de la proyección.
-
-**Verifica en la base:**
-| Tabla | Cuándo | Qué debe verse |
-|---|---|---|
-| `stored_events` (Q1) | Al instante | v1 `ContractCreated` y v2 `ContractApproved`, ambos con `fecha_contable` = D0. |
-| `event_streams` (Q2) | Al instante | Una fila `LoanContract` con `version_stream = 2 = ultima_version`. |
-| `event_outbox` (Q5) | Al instante | Un registro por cada evento (2). El estado puede quedar `Pending` si RabbitMQ no está conectado: no es fallo del flujo. |
-| `rm_loan_summaries` (Q3) | **Aún no** (antes de ~5 s) | Cero filas. Esto demuestra que el comando ya terminó sin proyección. |
-| `rm_loan_summaries` (Q3) | ~6 s después | `status = Approved`, `principal = current_balance = 100000`, `accrued_interest = 0`, `payments_made = 0`, `next_payment_date` = D0 + 1 mes, `version = 2`. |
-| `rm_pending_disbursements` (Q8) | ~6 s después | Una fila con `status = Approved`. |
-| `rm_loan_portfolio` (Q9) | ~6 s después | `total_loans = 1`. |
-| `projection_checkpoints` (Q6) | ~6 s después | Todos los `last_sequence` igualan `max_sequence`; 0 fallos sin resolver. |
-
-**A2. Desembolsar** (dos pasos)
-
-1. `POST {{baseUrl}}/loans/{{loanId}}/disburse`
-```json
-{ "disbursementMethod": "WIRE", "destinationAccount": "CR0000000001" }
-```
-   Esperado: 200, estado **`Disbursing`** (desembolso instruido, pendiente de confirmar).
-
-   **Verifica en la base:**
-   | Tabla | Qué debe verse |
-   |---|---|
-   | `stored_events` (Q1) | v3 `LoanDisbursed` con `fecha_contable` = D0. |
-   | `rm_loan_summaries` (Q3) | `status = Disbursing`, `disbursed_at` = D0, `version = 3`. |
-   | `rm_pending_disbursements` (Q8) | La misma fila ahora con `status = Disbursing` y el método/cuenta indicados. |
-
-2. `POST {{baseUrl}}/loans/{{loanId}}/confirm-disbursement`
-```json
-{ "confirmedBy": "tester" }
-```
-   Esperado: 200; tras ~6 s el `GET /loans/{{loanId}}` muestra **`Active`**.
-
-   **Verifica en la base:**
-   | Tabla | Qué debe verse |
-   |---|---|
-   | `stored_events` (Q1) | v4 `DisbursementConfirmed`. |
-   | `event_streams` (Q2) | `version_stream = 4`. |
-   | `rm_loan_summaries` (Q3) | `status = Active`, `version = 4`. |
-   | `rm_pending_disbursements` (Q8) | **Ya no hay fila** del préstamo (se retira al confirmar). |
-
-- Si el banco falla: `POST /loans/{{loanId}}/fail-disbursement` con `{ "reason": "..." }` → evento `DisbursementFailed`; en `rm_pending_disbursements` la fila vuelve a `status = Approved`.
-
-**A3. Devengo de interés** `POST {{baseUrl}}/admin/loans/{{loanId}}/accrue-interest`
-
-| Paso | Acción | Esperado en la respuesta |
-|---|---|---|
-| 1 | Con la fecha contable = D0 | `skipped: true`, razón "Ya devengado…" (periodo de 0 días) |
-| 2 | `POST /admin/business-date/advance` a D0 + 1 día, y volver a llamar | `skipped: false`, `periodStart` = D0, `periodEnd` = D0 + 1, interés de 1 día |
-| 3 | Llamarlo otra vez el mismo día contable | `skipped: true` (idempotente por fecha) |
-| 4 | Avanzar a D0 + 30 días y llamarlo | interés de 29 días (desde el último devengo) |
-
-- Solo actúa si el estado es `Active`; en `Disbursing` responde `skipped: true` con el estado como razón.
-
-**Verifica en la base después de cada paso:**
-| Paso | `stored_events` (Q1) | `rm_loan_summaries` (Q3) |
-|---|---|---|
-| 1 (omitido) | **Sin evento nuevo**. Esto confirma que ya no se guardan eventos de interés cero. | Sin cambios. |
-| 2 (1 día) | Nuevo `InterestAccrued`; `fecha_contable` = D0 + 1, `hora_real` = ahora (distintas). En `event_data`: `periodStart` = D0, `periodEnd` = D0 + 1. | `accrued_interest` = interés diario (100000 × tasa / 365 aprox.), `last_interest_accrual_date` = D0 + 1. |
-| 3 (repetido) | **Sin evento nuevo**. | Sin cambios. |
-| 4 (29 días) | Nuevo `InterestAccrued` con `periodStart` = D0 + 1, `periodEnd` = D0 + 30. | `accrued_interest` = suma de los dos devengos (30 días en total). |
-
-También `rm_loan_portfolio` (Q9): `total_interest_accrued` crece lo mismo que `accrued_interest`.
-
-**A4. Pago** `POST {{baseUrl}}/loans/{{loanId}}/payments`
-```json
-{ "amount": 10000, "currency": "CRC", "paymentMethod": "ACH", "referenceNumber": "PAY-001" }
-```
-- Métodos válidos: `ACH`, `Wire`, `Check`, `Card`, `Cash`.
-- Avanza la fecha contable al vencimiento de la 1ª cuota (D0 + 1 mes) y paga ese día. Esperado: 200.
-
-**Verifica en la base:**
-| Tabla | Qué debe verse |
-|---|---|
-| `stored_events` (Q1) | Nuevo `PaymentApplied` con `fecha_contable` = día del pago (no la fecha real de hoy). En `event_data`: `principalPaid`, `interestPaid`, `newBalance`, `paymentNumber = 1`. |
-| `rm_payment_history` (Q4) | Una fila: `payment_number = 1`, **`payment_date` = fecha contable**, `status = completed`, `total_amount = 10000`, `balance_after` = `newBalance` del evento. |
-| `rm_loan_summaries` (Q3) | `current_balance` bajó, `accrued_interest` bajó por el `interestPaid`, `payments_made = 1`, `last_payment_at` = fecha contable. |
-| `rm_loan_portfolio` (Q9) | `total_collected_principal` y `total_collected_interest` subieron lo pagado. |
-| Orden de la cascada | El pago aplica primero a comisiones, luego a interés devengado, luego a capital: `interest_paid` debe agotar el interés devengado antes de que `principal_paid` sea > 0. |
-
-**A5. Mora y jobs** (sin pagar la 2ª cuota)
-1. Avanza la fecha contable a la fecha de la 2ª cuota + 10 días (la gracia de la política `default` es de unos 5 días).
-2. `POST {{baseUrl}}/admin/jobs/interest-accrual` → 200.
-3. `POST {{baseUrl}}/admin/jobs/payment-missed` → 200.
-4. Si lo corres otra vez el mismo día contable, no duplica la cuota incumplida.
-5. Sigue avanzando hasta superar el umbral de default de la política (`AutoDefaultThresholdDays`, p. ej. 90 días): el contrato pasa a `Default`.
-6. Con la fecha en D0 y el préstamo al día, `rm_delinquent_loans` no lo incluye.
-
-**Verifica en la base (tras el paso 3):**
-| Tabla | Qué debe verse |
-|---|---|
-| `stored_events` (Q1) | Nuevo `InterestAccrued` (devengo al día) y nuevo `PaymentMissed` con `daysOverdue` ≈ 10 y `fecha_contable` = la fecha actual. |
-| `rm_loan_summaries` (Q3) | `status = Delinquent`, `payments_missed = 1`, `total_fees` subió por la comisión de mora, `accrued_penalty_interest` > 0 si la política define tasa de mora. |
-| `rm_delinquent_loans` (Q8) | Una fila del préstamo: `days_overdue` ≈ 10, `payments_missed = 1`, `collection_status` inicial. |
-| Repetir el job (paso 4) | `stored_events` **no** gana otro `PaymentMissed` (cuenta igual que antes). |
-| Paso 5 (umbral) | `ContractDefaulted` en Q1; `rm_loan_summaries`: `status = Default`, `defaulted_at` = fecha contable; `rm_delinquent_loans` y `rm_pending_disbursements` conservan/retiran según estado. |
-
-**A6. Riesgo**
-- `GET {{baseUrl}}/loans/risk-summary` → 200.
-- **No hay endpoint para correr el job de clasificación a mano**: lo ejecuta el `RiskClassificationWorker` a la hora `Jobs:RiskClassification:RunTime` (por defecto 02:00 UTC). Para probarlo sin esperar, cambia esa hora en `appsettings.Development.json` a unos minutos adelante y reinicia la API, o usa la reclasificación manual.
-- `PUT {{baseUrl}}/loans/{{loanId}}/risk-category` (cuerpo según `RiskEndpoints`; ver Swagger) reclasifica a mano.
-
-**Verifica en la base:**
-| Tabla | Qué debe verse |
-|---|---|
-| `stored_events` (Q1) | Evento `LoanRiskCategoryChanged` (la clasificación es un evento, no una columna escrita por un job) con su `fecha_contable`. |
-| `rm_loan_summaries` (Q3) | `risk_category` y `estimated_provision` actualizados. |
-| `audit_log` | Solo la reclasificación **manual** deja fila: `select action, entity_id, user_id, details from audit_log order by occurred_at desc;` → `risk.manual.reclassified`. |
-
-## Flujo B: D-00 (decisiones sin proyecciones)
-
-1. Anota Q3 y Q4 del préstamo (resumen y pagos).
-2. `POST {{baseUrl}}/admin/projection/rebuild` → 200 (vacía `rm_*`, reinicia checkpoints).
-3. Antes de que termine el replay: `POST {{baseUrl}}/admin/jobs/interest-accrual` → 200 sin error (los jobs leen `event_streams`, no `rm_*`). Con pocos datos el replay puede terminar antes y no se nota.
-4. Espera ~10 s y repite Q3 y Q4: **mismos valores** (lo que valida `ProjectionReconstructionTests`).
-5. `GET {{baseUrl}}/admin/projection/failures` → lista vacía.
-
-**Verifica en la base:**
-| Momento | Qué debe verse |
-|---|---|
-| Justo después del `rebuild` | `projection_checkpoints` en 0 (o sin filas) y `rm_loan_summaries`, `rm_payment_history`, etc. **vacías**; `stored_events` y `event_streams` **intactos** (mismo conteo que antes). |
-| Durante el replay | `select count(*) from rm_loan_summaries` va subiendo; los jobs siguen respondiendo 200. |
-| Al terminar | Q6: `last_sequence = max_sequence` en todos los proyectores. Q3 y Q4 **idénticos** a lo anotado en el paso 1 (incluyendo `payment_date` = fecha contable y `last_payment_at`). |
-| Fallos | `select * from projection_failures` → 0 filas. |
-
-## Flujo C: crédito revolvente
-
-Los jobs revolventes no se han medido ni ejercitado con datos reales; este flujo los cubre, con fechas contables.
 
 1. `POST {{baseUrl}}/revolving-credits`
 ```json
@@ -280,51 +292,37 @@ Los jobs revolventes no se han medido ni ejercitado con datos reales; este flujo
 ```
    Guarda el id como `creditId`.
 
-   **Verifica:** `event_streams` una fila `RevolvingCredit`; Q1 con `<creditId>` → v1 `CreditLineCreated`. Q10 (~6 s): `status = Pending`, `credit_limit = 500000`, `current_balance = 0`, `available_credit = 500000`.
+   **Verifica:** `event_streams` una fila `RevolvingCredit`; los eventos con `<creditId>` → v1 `CreditLineCreated`. el resumen (~6 s): `status = Pending`, `credit_limit = 500000`, `current_balance = 0`, `available_credit = 500000`.
 2. `POST /revolving-credits/{{creditId}}/activate`
 
-   **Verifica:** Q1 → `CreditLineActivated` (`fecha_contable` = fecha actual). Q10: `status = Active`, `activated_at` = fecha contable, `next_statement_date` definida.
+   **Verifica:** los eventos → `CreditLineActivated` (`fecha_contable` = fecha actual). el resumen: `status = Active`, `activated_at` = fecha contable, `next_statement_date` definida.
 3. `POST /revolving-credits/{{creditId}}/draw` → `{ "amount": 100000, "currency": "CRC", "description": "Compra de prueba" }`
 
-   **Verifica:** Q1 → `FundsDrawn`. Q10: `current_balance = 100000`, `available_credit = 400000`; la segunda consulta muestra una transacción `Draw` con `balance_after = 100000`.
+   **Verifica:** los eventos → `FundsDrawn`. el resumen: `current_balance = 100000`, `available_credit = 400000`; la segunda consulta muestra una transacción `Draw` con `balance_after = 100000`.
 4. **Devengo:** `POST {{baseUrl}}/admin/revolving-credits/{{creditId}}/accrue-interest`
-   - Con la fecha contable del día de la activación: `skipped: true` (sin evento nuevo en Q1).
-   - Avanza la fecha 1 día y repite: `skipped: false`, interés de 1 día → Q1: `RevolvingInterestAccrued`; Q10: `accrued_interest` > 0 y `last_interest_accrual_date` = nueva fecha.
+   - Con la fecha contable del día de la activación: `skipped: true` (sin evento nuevo en los eventos).
+   - Avanza la fecha 1 día y repite: `skipped: false`, interés de 1 día → los eventos: `RevolvingInterestAccrued`; el resumen: `accrued_interest` > 0 y `last_interest_accrual_date` = nueva fecha.
    - Repetir el mismo día: `skipped: true` (sin evento nuevo).
 5. **Estado de cuenta:** avanza la fecha contable hasta pasar el día de corte (15) y llama `POST {{baseUrl}}/admin/revolving-credits/{{creditId}}/generate-statement` (usa la fecha contable como fecha del estado). Esperado: 200 con `StatementDate` = fecha contable, `NewBalance` y `MinimumPayment`.
 
-   **Verifica:** Q1 → `StatementGenerated`. Q10 (tercera consulta): una fila con `statement_date` = fecha contable, `previous_balance = 0`, `purchases = 100000`, `interest_charged` = el interés devengado, `new_balance` = suma, `minimum_payment` ≈ 5 % del saldo, `is_paid = false`; en el resumen, `last_statement_date`, `payment_due_date` y `current_minimum_payment` actualizados.
+   **Verifica:** los eventos → `StatementGenerated`. el resumen (tercera consulta): una fila con `statement_date` = fecha contable, `previous_balance = 0`, `purchases = 100000`, `interest_charged` = el interés devengado, `new_balance` = suma, `minimum_payment` ≈ 5 % del saldo, `is_paid = false`; en el resumen, `last_statement_date`, `payment_due_date` y `current_minimum_payment` actualizados.
 6. **Pago:** `POST /revolving-credits/{{creditId}}/payments` → `{ "amount": 20000, "currency": "CRC", "paymentMethod": "ACH" }`. La fecha del pago es la fecha contable.
 
-   **Verifica:** Q1 → `RevolvingPaymentApplied`; si el pago cubre el mínimo, también `RevolvingStatementSettled` (el estado queda `is_paid = true`). Q10: `current_balance` bajó 20000 (primero a interés y comisiones); transacción `Payment` con `transaction_date` = fecha contable.
-7. Tras ~6 s: `GET /revolving-credits/{{creditId}}`, `/transactions`, `/statements` deben coincidir con las consultas Q10.
+   **Verifica:** los eventos → `RevolvingPaymentApplied`; si el pago cubre el mínimo, también `RevolvingStatementSettled` (el estado queda `is_paid = true`). el resumen: `current_balance` bajó 20000 (primero a interés y comisiones); transacción `Payment` con `transaction_date` = fecha contable.
+7. Tras ~6 s: `GET /revolving-credits/{{creditId}}`, `/transactions`, `/statements` deben coincidir con las consultas el resumen.
 8. **Mora:** sin pagar el mínimo del siguiente estado, avanza la fecha pasada su vencimiento más la gracia y corre `POST /admin/jobs/revolving-payment-missed`. Esperado: 200; el estado vencido se registra una sola vez aunque repitas el job el mismo día contable.
 
-   **Verifica:** Q1 → un `RevolvingPaymentMissed`; Q10: `consecutive_missed_payments = 1`. Repetir el job: **sin evento nuevo**.
-9. **Jobs:** `POST /admin/jobs/revolving-interest-accrual`, `/statement-generation`, `/revolving-payment-missed`. Esperado: 200 y sin duplicar estado de cuenta ni devengo en la misma fecha contable (Q1 sin eventos repetidos para la misma `fecha_contable`).
+   **Verifica:** los eventos → un `RevolvingPaymentMissed`; el resumen: `consecutive_missed_payments = 1`. Repetir el job: **sin evento nuevo**.
+9. **Jobs:** `POST /admin/jobs/revolving-interest-accrual`, `/statement-generation`, `/revolving-payment-missed`. Esperado: 200 y sin duplicar estado de cuenta ni devengo en la misma fecha contable (los eventos sin eventos repetidos para la misma `fecha_contable`).
 10. `GET /loans/customer/{{customerId}}` **no** debe mostrar la línea revolvente como préstamo (equivale a `Catalog_DoesNotReturnLoansForRevolvingType`).
 
     **Verifica:** `rm_loan_summaries` no tiene fila con el id de la línea; `event_streams` la tiene con `stream_type = 'RevolvingCredit'`.
 
 > No se ha verificado aún si `activate` sigue el mismo patrón de confirmación que el desembolso del préstamo: anótalo en el registro si aparece.
 
-## Flujo D: regla de préstamos activos
-
-- Repite A1 + A2 (con confirmación) varias veces con el mismo `customerId`.
-- Esperado: al superar el máximo de la política `default`, A1 rechaza con el motivo de `ActiveLoansRule`.
-- Solo cuentan como activos los desembolsados/confirmados.
-- Se liberan con `POST /loans/{id}/payoff` (`{ "paymentMethod": "ACH" }`).
-
-**Verifica en la base:**
-| Tabla | Qué debe verse |
-|---|---|
-| `event_streams` | Un stream `LoanContract` por cada préstamo creado; **el rechazado no crea stream** (el conteo no sube). |
-| `stored_events` | Solo los préstamos aprobados tienen `ContractCreated`; la regla decide con los eventos, no con `rm_*`. |
-| `payoff` | Tras `payoff`: evento `PaymentApplied` + `ContractPaidOff`; `rm_loan_summaries.status = PaidOff`, `current_balance = 0`; `rm_pending_disbursements` sin fila; al crear otro préstamo ya no se rechaza. |
-
 ## Qué reportar si algo falla
 
-Endpoint, código HTTP, cuerpo de la respuesta **y el resultado de Q1/Q2/Q6** del préstamo afectado. Casos más sensibles: Flujo B (jobs durante el rebuild y valores iguales después), C9 (jobs revolventes sin duplicar) y C10 (la revolvente no se cuela como préstamo).
+Dime: el día del manual, el endpoint, el código HTTP, el cuerpo de la respuesta y el resultado del `GET /loans/{id}` del préstamo afectado (y la consulta de eventos si la tienes). Los casos más sensibles son la reconstrucción de proyecciones (que los datos sean iguales después), los procesos revolventes sin duplicar y que la línea revolvente no aparezca como préstamo.
 
 ## Registro de correcciones
 
@@ -340,3 +338,21 @@ Endpoint, código HTTP, cuerpo de la respuesta **y el resultado de Q1/Q2/Q6** de
 | 2026-11-16 | Verificación | Algunas expectativas del manual se dedujeron del código y no se han visto en una corrida real (cascada exacta del pago, `collection_status` inicial, columnas del revolvente tras estado de cuenta) | Si una tabla no coincide con lo escrito, anótalo aquí: puede ser un error del manual o del proyector |
 | 2026-11-16 | Q3 | `next_payment_date` y `next_payment_amount` en null en `rm_loan_summaries` | `PaymentSchedule.Entries` solo tenía getter y se deserializaba vacío (el evento sí guardaba las cuotas). Afectaba también a la rehidratación del agregado (mora y pagos). Corregido con `[JsonInclude]`; prueba `PaymentScheduleSerializationTests`. Tras reiniciar la API, `POST /admin/projection/rebuild` rellena los préstamos existentes |
 | 2026-11-16 | A4 | `next_payment_date` / `next_payment_amount` no cambiaban tras un pago | No dependen de ningún job: el agregado sí avanzaba a la cuota siguiente pero el evento `PaymentApplied` no la llevaba y el proyector no tocaba esas columnas. Ahora `PaymentApplied` trae `NextPaymentDueDate` y `NextPaymentAmount` (nulos si no quedan cuotas) y `LoanSummaryProjector` las aplica. Los pagos ya registrados antes no las tienen y conservan el valor previo |
+| 2026-11-20 | A6 | `GET /loans/{id}` no mostraba `riskCategory` aunque el evento y `rm_loan_summaries.risk_category` eran correctos | `LoanSummaryResponse` no incluía los campos de riesgo. Ahora devuelve `riskCategory` y `estimatedProvision` |
+| 2026-11-20 | Flujo B | Pasos confusos: no decía qué probar ni cómo saber que el job funcionó con `rm_*` vacía | Reescrito con objetivo, preparación (avanzar 1 día para que haya devengo pendiente), verificación clave en Q1 y qué reportar si falla |
+| 2026-11-20 | Flujo B | Seguía confuso: dependía de una carrera contra el rebuild (que termina en segundos) y el job no hacía nada | Rediseñado sin carrera: se vacía `rm_loan_summaries` con `truncate`, se corre el job y se comprueba el `InterestAccrued` nuevo en Q1; luego se reconstruye y se compara |
+| 2026-11-23 | Flujo B | Escenario del job con `truncate` aún demasiado complejo | Simplificado a rebuild y comparar Q3/Q4; la prueba de que los jobs no leen `rm_*` queda a cargo de `D00ConformanceTests` |
+| 2026-11-23 | A5 | La mora no se curaba al pagar, el pago parcial contaba como cuota y los cargos de mora se calculaban una sola vez sobre el saldo total | Cambio `installment-level-delinquency`: estado por cuota, estado `PastDue` (antes `Delinquent`), cargos desde que termina la gracia (interés moratorio diario sobre capital vencido y cargo fijo por cuota), prelación por cuota, salida de mora al cubrir lo vencido e historial de atrasos. Se aplicó la migración `20261123_InstallmentLevelDelinquency.sql` en el homelab; hacer `projection/rebuild` para ver el estado nuevo de los préstamos existentes |
+| 2026-11-23 | A4b | No había forma de que el abono a capital recalculara el plan | El pago que sobra de la cuota y la mora reduce capital y recalcula las cuotas futuras en el mismo evento: `ReduceTerm` (por defecto, misma cuota y menos cuotas) o `ReduceInstallment` (mismo plazo y cuota menor), por préstamo; se elige al crear (`prepaymentRecalculation`) o con `PUT /loans/{id}/prepayment-recalculation`. Columna nueva `prepayment_recalculation` (migración `20261123_InstallmentLevelDelinquency.sql`, ya reaplicada en el homelab) |
+| 2026-11-23 | A5b | No había forma de ver el estado de cada cuota | `GET /loans/{id}/installments` devuelve el plan con estado (`Pending`, `Partial`, `Paid`, `PastDue`), lo pagado, lo pendiente y los cargos por cuota; sale de la tabla nueva `rm_loan_installments` (migración `20261123_InstallmentLevelDelinquency.sql`). Tras el `projection/rebuild` se llena para los préstamos existentes |
+| 2026-11-23 | Preparación | La política `default` tiene `penalty_rate = 0` y `late_fee_amount = 0`: con el manual anterior nunca se verían cargos de mora | Nuevo paso de configuración por SQL (36 % anual y cargo fijo 500) antes de empezar |
+| 2026-11-23 | Preparación | Pruebas con datos de corridas anteriores mezclaban eventos del modelo viejo con el nuevo | Base limpiada con el nuevo `Scripts/reset-homelab-test-data.sh --yes` (hace respaldo, conserva catálogos y clientes). Respaldo previo: `credit-20261123-163402.dump` |
+| 2026-11-23 | Flujo A | Un solo préstamo no alcanza para probar parcial, mora, cura, default y las dos modalidades de recálculo, y la fecha no retrocede | Nueva sección «Escenario completo»: cuatro préstamos (L1–L4) y una línea de tiempo por hitos H0–H10; los pasos A3–A5b indican en qué préstamo y hito se hacen |
+| 2026-11-23 | A5 | Pedía avanzar día por día hasta la gracia y hasta los 90 días | El job de mora se pone al día en una sola corrida (cargo fijo e interés moratorio de todos los días), así que se avanza por hitos |
+| 2026-11-23 | A4/A5 | Pagar sin devengar antes no refleja el interés real de la cuota (interés exigible = devengado) | En cada hito se corre `interest-accrual` antes de pagar |
+| 2026-11-23 | Flujo D | Decía que la regla rechaza al superar un máximo | `ActiveLoansRule` solo suma +1 punto a la tasa si hay un préstamo activo; nunca rechaza. Reescrito |
+| 2026-11-23 | Q3/Q8/Q11 | Q3 no traía las columnas de mora; no había consulta de cuotas; `days_overdue` parecía diario | Q3 ampliada, nueva Q11 (`rm_loan_installments`) y nota: `days_overdue` es el del último evento de mora o pago |
+| 2026-11-24 | Todo | El manual era confuso: consultas Q1–Q11 al inicio, códigos (L1, H4, V1, Q3) y mucho SQL; había que subir y bajar | Reescrito en prosa, por días con fechas reales, con nombres en vez de códigos (Puntual, Parcial, Moroso, Incumplido) y verificando con `GET /loans/{id}` y `GET /loans/{id}/installments`; el SQL queda solo para mirar eventos. Base limpiada de nuevo con el reset (respaldo `credit-20261124-102901.dump`) y política de mora ya aplicada |
+| 2026-11-24 | Día 8 | Decía que con `ReduceTerm` el plazo bajaba con 3 000 de abono; en una corrida real, un sobrante de 616,48 dejó el plazo en 12 y solo bajó la última cuota (de 9 383,52 a 6 402,79) | `ReduceTerm` solo quita cuotas cuando el sobrante alcanza para cuotas completas; el manual usa cuota + 20 000 y explica los dos casos |
+| 2026-11-24 | Día 9 | Decía que L1 y L2 seguían `Active` y que L3 «ya habría salido de mora» al saltar a V1 + 100 días | Al saltar sin pagar, todos tienen cuotas vencidas nuevas y quedan `PastDue`; solo Incumplido llega a `Default`. Deducido del código, por confirmar |
+| 2026-11-27 | Día 6 | Decía que había varios `PenaltyInterestAccrued` (uno por día); en la corrida real hay uno solo por moroso | Es un evento por corrida que cubre todos los días del periodo (`periodStart`–`periodEnd`); el cálculo sí es diario. Manual corregido |

@@ -18,4 +18,7 @@ public record ContractCreated : DomainEvent
     public RateType RateType { get; init; } = RateType.Fixed;
     public decimal Spread { get; init; } = 0;
     public string? ReferenceRateId { get; init; }
+
+    /// <summary>Cómo se recalcula el plan al abonar a capital. Nulo en eventos históricos (equivale a ReduceTerm).</summary>
+    public PrepaymentRecalculation? PrepaymentRecalculation { get; init; }
 }

@@ -5,6 +5,7 @@ namespace CreditSystem.Domain.Abstractions.Services;
 public interface ILoanQueryService
 {
     Task<LoanSummaryReadModel?> GetLoanSummaryAsync(Guid loanId, CancellationToken ct = default);
+    Task<IReadOnlyList<LoanInstallmentReadModel>> GetLoanInstallmentsAsync(Guid loanId, CancellationToken ct = default);
     Task<IReadOnlyList<LoanSummaryReadModel>> GetCustomerLoansAsync(Guid customerId, CancellationToken ct = default);
     Task<IReadOnlyList<DelinquentLoanReadModel>> GetDelinquentLoansAsync(int? minDaysOverdue = null, string? collectionStatus = null,CancellationToken ct = default);
     Task<IReadOnlyList<PaymentHistoryReadModel>> GetPaymentHistoryAsync(Guid loanId, CancellationToken ct = default);

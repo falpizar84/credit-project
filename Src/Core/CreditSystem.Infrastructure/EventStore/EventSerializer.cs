@@ -21,6 +21,8 @@ public class JsonEventSerializer : IEventSerializer
             DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
             Converters =
             {
+                // Primero: acepta el alias histórico "Delinquent" del estado (ahora PastDue) al leer eventos y snapshots.
+                new CreditSystem.Domain.Enums.ContractStatusJsonConverter(),
                 new JsonStringEnumConverter(),
                 // new MoneyJsonConverter(),
                 // new InterestRateJsonConverter()

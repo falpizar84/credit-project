@@ -42,12 +42,41 @@ public class LoanQueryService: ILoanQueryService
                 version               AS Version,
                 updated_at            AS UpdatedAt,
                 risk_category         AS RiskCategory,
-                estimated_provision   AS EstimatedProvision
+                estimated_provision   AS EstimatedProvision,
+                overdue_amount        AS OverdueAmount,
+                past_due_since        AS PastDueSince,
+                max_days_past_due     AS MaxDaysPastDue,
+                last_past_due_at      AS LastPastDueAt,
+                last_cured_at         AS LastCuredAt,
+                prepayment_recalculation AS PrepaymentRecalculation
             FROM rm_loan_summaries
             WHERE loan_id = @LoanId";
         
         await using var connection = new NpgsqlConnection(_connectionString);
         return await connection.QuerySingleOrDefaultAsync<LoanSummaryReadModel>(sql, new { LoanId = loanId });
+    }
+
+    public async Task<IReadOnlyList<LoanInstallmentReadModel>> GetLoanInstallmentsAsync(Guid loanId, CancellationToken ct = default)
+    {
+        const string sql = @"
+            SELECT loan_id                  AS LoanId,
+                   installment_number       AS InstallmentNumber,
+                   due_date                 AS DueDate,
+                   status                   AS Status,
+                   scheduled                AS Scheduled,
+                   interest_paid            AS InterestPaid,
+                   principal_paid           AS PrincipalPaid,
+                   interest_due             AS InterestDue,
+                   principal_due            AS PrincipalDue,
+                   late_fee_pending         AS LateFeePending,
+                   penalty_interest_pending AS PenaltyInterestPending
+            FROM rm_loan_installments
+            WHERE loan_id = @LoanId
+            ORDER BY installment_number";
+
+        await using var connection = new NpgsqlConnection(_connectionString);
+        var rows = await connection.QueryAsync<LoanInstallmentReadModel>(sql, new { LoanId = loanId });
+        return rows.ToList().AsReadOnly();
     }
 
     public async Task<IReadOnlyList<LoanSummaryReadModel>> GetCustomerLoansAsync(Guid customerId, CancellationToken ct = default)
@@ -78,7 +107,13 @@ public class LoanQueryService: ILoanQueryService
                 version               AS Version,
                 updated_at            AS UpdatedAt,
                 risk_category         AS RiskCategory,
-                estimated_provision   AS EstimatedProvision
+                estimated_provision   AS EstimatedProvision,
+                overdue_amount        AS OverdueAmount,
+                past_due_since        AS PastDueSince,
+                max_days_past_due     AS MaxDaysPastDue,
+                last_past_due_at      AS LastPastDueAt,
+                last_cured_at         AS LastCuredAt,
+                prepayment_recalculation AS PrepaymentRecalculation
             FROM rm_loan_summaries
             WHERE customer_id = @CustomerId
             ORDER BY created_at DESC";

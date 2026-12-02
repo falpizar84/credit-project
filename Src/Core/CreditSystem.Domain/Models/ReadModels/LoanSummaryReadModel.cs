@@ -33,9 +33,19 @@ public class LoanSummaryReadModel
     public decimal Spread { get; set; } = 0;
     public string? ReferenceRateId { get; set; }
 
+    // Mora vigente e historial de atrasos (derivados de los eventos).
+    public decimal OverdueAmount { get; set; }
+    public DateTime? PastDueSince { get; set; }
+    public int MaxDaysPastDue { get; set; }
+    public DateTime? LastPastDueAt { get; set; }
+    public DateTime? LastCuredAt { get; set; }
+
+    /// <summary>Cómo se recalcula el plan al abonar a capital: ReduceTerm | ReduceInstallment.</summary>
+    public string PrepaymentRecalculation { get; set; } = "ReduceTerm";
+
     // Computed
     [JsonIgnore]
     public decimal TotalOwed => CurrentBalance + AccruedInterest + AccruedPenaltyInterest + TotalFees;
     [JsonIgnore]
-    public bool IsDelinquent => PaymentsMissed > 0;
+    public bool IsPastDue => Status == "PastDue";
 }

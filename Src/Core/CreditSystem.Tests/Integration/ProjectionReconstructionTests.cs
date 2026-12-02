@@ -10,6 +10,10 @@ using CreditSystem.Domain.Abstractions.EventStore;
 using CreditSystem.Domain.Abstractions.Projections;
 using CreditSystem.Domain.Abstractions.Repositories;
 using CreditSystem.Domain.Services;
+using CreditSystem.Domain.Aggregates.LoanContract;
+using CreditSystem.Domain.Enums;
+using CreditSystem.Domain.Services.Amortization;
+using CreditSystem.Domain.ValueObjects;
 using CreditSystem.Infrastructure.EventStore;
 using CreditSystem.Infrastructure.Projectors;
 using CreditSystem.Infrastructure.Repositories;
@@ -72,6 +76,8 @@ public class ProjectionReconstructionTests
         }
     }
 
+    private sealed record InstRow(int N, string Status, decimal Scheduled, decimal LateFeePending, decimal PenaltyInterestPending);
+
     private static string RepoFile(string relative)
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
@@ -116,6 +122,7 @@ public class ProjectionReconstructionTests
         s.AddScoped<ILoanContractRepository, LoanContractRepository>();
         s.AddScoped<IRevolvingCreditRepository, RevolvingCreditRepository>();
         s.AddScoped<IUnderwritingPolicyRepository>(_ => new UnderwritingPolicyRepository(cs));
+        s.AddScoped<ICreditProductRepository>(_ => new CreditProductRepository(cs));
         s.AddScoped<IReferenceRateRepository, ReferenceRateRepository>();
         s.AddScoped<RiskClassificationService>();
         s.Configure<LateFeeConfiguration>(_ => { });
@@ -132,6 +139,7 @@ public class ProjectionReconstructionTests
         s.AddSingleton<IProjectionStore>(sp => new PostgresProjectionStore(cs, sp.GetRequiredService<ILogger<PostgresProjectionStore>>()));
         s.AddScoped<ICustomerReadRepository>(_ => new CustomerReadRepository(cs));
         s.AddScoped<IProjection, LoanSummaryProjector>();
+        s.AddScoped<IProjection, LoanInstallmentsProjector>();
         s.AddScoped<IProjection, DelinquentLoansProjector>();
         s.AddScoped<IProjection, PaymentHistoryProjector>();
         s.AddScoped<IProjection, LoanPortfolioProjector>();
@@ -178,7 +186,7 @@ public class ProjectionReconstructionTests
         try
         {
             await using var c = new NpgsqlConnection(cs);
-            var deadline = DateTime.UtcNow.AddSeconds(120);
+            var deadline = DateTime.UtcNow.AddSeconds(360); // la base remota proyecta ~1 evento/s por proyector; el job de mora emite cientos sobre los datos E2E
             while (DateTime.UtcNow < deadline)
             {
                 var max = await c.ExecuteScalarAsync<long>("SELECT COALESCE(MAX(sequence),0) FROM stored_events");
@@ -188,7 +196,12 @@ public class ProjectionReconstructionTests
                 if (projectors >= 8 && behind == 0) return;
                 await Task.Delay(500);
             }
-            throw new TimeoutException("Los proyectores no alcanzaron el final del log a tiempo");
+            var failures = (await c.QueryAsync<string>(
+                "SELECT projector_name || ' / ' || event_type || ': ' || LEFT(error_message, 300) FROM projection_failures ORDER BY id LIMIT 5")).ToList();
+            var max2 = await c.ExecuteScalarAsync<long>("SELECT COALESCE(MAX(sequence),0) FROM stored_events");
+            var cps = (await c.QueryAsync<string>("SELECT projector_name || '=' || last_sequence FROM projection_checkpoints ORDER BY projector_name")).ToList();
+            throw new TimeoutException($"Los proyectores no alcanzaron el final del log a tiempo (max={max2}; checkpoints: {string.Join(", ", cps)}). Fallos de proyección: "
+                + (failures.Count == 0 ? "(ninguno)" : string.Join(" | ", failures)));
         }
         finally
         {
@@ -298,6 +311,106 @@ public class ProjectionReconstructionTests
             }
         }
         foreach (var table in maintained.Keys.OrderBy(x => x))
+            rebuilt[table].Should().Equal(maintained[table], $"{table}: reconstruir debe dar lo mismo que mantener al día");
+    }
+
+    /// <summary>
+    /// installment-level-delinquency: un préstamo que cae en mora, paga parcial, sale de mora y abona a capital
+    /// proyecta el estado, el historial y el recálculo del plan, y reconstruir da las mismas tablas.
+    /// </summary>
+    [PostgresFact]
+    public async Task PastDueLifecycle_ProjectsStatusHistoryAndPlan_AndRebuildsIdentically()
+    {
+        await using var db = ScratchCopy.Create();
+        await using (var c = new NpgsqlConnection(db.ConnectionString))
+            await c.ExecuteAsync("TRUNCATE TABLE event_outbox, stored_events, event_streams, event_snapshots RESTART IDENTITY CASCADE");
+        await TruncateProjectionsAsync(db.ConnectionString);
+        await using var root = Build(db.ConnectionString);
+
+        var day0 = new DateTime(2026, 3, 10, 0, 0, 0, DateTimeKind.Utc);
+        var loanId = Guid.Empty;
+
+        async Task Do(DateTime date, Action<LoanContractAggregate> act)
+        {
+            using var scope = root.CreateScope();
+            var repo = scope.ServiceProvider.GetRequiredService<ILoanContractRepository>();
+            var loan = (await repo.GetByIdAsync(loanId))!;
+            loan.WithBusinessDate(date);
+            act(loan);
+            await repo.SaveAsync(loan);
+        }
+
+        using (var scope = root.CreateScope())
+        {
+            var repo = scope.ServiceProvider.GetRequiredService<ILoanContractRepository>();
+            var loan = LoanContractAggregate.Create(
+                Guid.NewGuid(), new Money(10_000m, "CRC"), new InterestRate(12m, RateType.Fixed, 0m, null), 12,
+                AmortizationMethod.French, new FrenchAmortizationCalculator(), new Dictionary<string, object>(),
+                businessDate: day0);
+            loan.Disburse("WIRE", "CR1");
+            loan.ConfirmDisbursement("test");
+            loanId = loan.Id;
+            await repo.SaveAsync(loan);
+        }
+
+        var due1 = day0.AddMonths(1);
+        var d1 = due1.AddDays(1);
+        var d2 = due1.AddDays(7);
+
+        await Do(d1, l => { l.TryAccrueInterest(d1); l.ProcessDelinquency(d1, 5, 36m, 150m, 90); });
+        await Do(d2, l => { l.TryAccrueInterest(d2); l.ProcessDelinquency(d2, 5, 36m, 150m, 90); });
+        await Do(d2, l => l.ApplyPayment(Guid.NewGuid(), new Money(l.State.Installments.First().TotalPending / 2, "CRC"), PaymentMethod.ACH));
+        await Do(d2, l => l.ApplyPayment(Guid.NewGuid(), new Money(l.State.Installments.First().TotalPending, "CRC"), PaymentMethod.ACH));
+        var d3 = d2.AddDays(1);
+        await Do(d3, l =>
+        {
+            l.ChangePrepaymentRecalculation(PrepaymentRecalculation.ReduceInstallment);
+            l.TryAccrueInterest(d3);
+            var cuota = l.State.Installments.First(i => !i.IsPaid).Scheduled;
+            l.ApplyPayment(Guid.NewGuid(), new Money(cuota + 3_000m, "CRC"), PaymentMethod.ACH);
+        });
+
+        await CatchUpProjectionsAsync(root, db.ConnectionString);
+
+        await using (var c = new NpgsqlConnection(db.ConnectionString))
+        {
+            (await c.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM projection_failures WHERE resolved = false")).Should().Be(0);
+            var row = await c.QuerySingleAsync(
+                @"SELECT status, overdue_amount, past_due_since, payments_missed, payments_made, max_days_past_due,
+                         last_past_due_at, last_cured_at, prepayment_recalculation, term_months
+                  FROM rm_loan_summaries WHERE loan_id = @id", new { id = loanId });
+            ((string)row.status).Should().Be("Active", "pagó todo lo vencido");
+            ((decimal)row.overdue_amount).Should().Be(0m);
+            ((DateTime?)row.past_due_since).Should().BeNull();
+            ((int)row.payments_missed).Should().Be(1, "historial");
+            ((int)row.payments_made).Should().Be(2);
+            ((int)row.max_days_past_due).Should().BeGreaterThanOrEqualTo(7);
+            ((DateTime?)row.last_past_due_at).Should().NotBeNull();
+            ((DateTime?)row.last_cured_at).Should().NotBeNull();
+            ((string)row.prepayment_recalculation).Should().Be("ReduceInstallment");
+            ((int)row.term_months).Should().Be(12);
+            (await c.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM rm_delinquent_loans WHERE loan_id = @id", new { id = loanId }))
+                .Should().Be(0, "ya no está en mora");
+
+            // Cuotas: la 1ª y la 2ª pagadas; con ReduceInstallment se conserva el plazo y baja la cuota restante.
+            var inst = (await c.QueryAsync<InstRow>(
+                @"SELECT installment_number AS N, status AS Status, scheduled AS Scheduled,
+                         late_fee_pending AS LateFeePending, penalty_interest_pending AS PenaltyInterestPending
+                  FROM rm_loan_installments WHERE loan_id = @id ORDER BY installment_number",
+                new { id = loanId })).ToList();
+            inst.Count.Should().Be(12);
+            inst.Take(2).Should().OnlyContain(r => r.Status == "Paid");
+            inst.Skip(2).Should().OnlyContain(r => r.Status == "Pending");
+            inst.Should().OnlyContain(r => r.LateFeePending == 0m && r.PenaltyInterestPending == 0m);
+            inst[3].Scheduled.Should().BeLessThan(inst[0].Scheduled, "la cuota bajó tras el abono a capital");
+        }
+
+        var maintained = await SnapshotProjectionsAsync(db.ConnectionString);
+        await TruncateProjectionsAsync(db.ConnectionString);
+        await CatchUpProjectionsAsync(root, db.ConnectionString);
+        var rebuilt = await SnapshotProjectionsAsync(db.ConnectionString);
+
+        foreach (var table in maintained.Keys)
             rebuilt[table].Should().Equal(maintained[table], $"{table}: reconstruir debe dar lo mismo que mantener al día");
     }
 

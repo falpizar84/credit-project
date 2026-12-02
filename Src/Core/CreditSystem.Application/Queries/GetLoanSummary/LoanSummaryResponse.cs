@@ -22,6 +22,20 @@ public record LoanSummaryResponse
     public DateTime CreatedAt { get; init; }
     public DateTime? DisbursedAt { get; init; }
     public DateTime? PaidOffAt { get; init; }
+    public string? RiskCategory { get; init; }
+    public decimal? EstimatedProvision { get; init; }
+
+    /// <summary>Monto vencido (cuotas vencidas con sus cargos); 0 al día.</summary>
+    public decimal OverdueAmount { get; init; }
+    /// <summary>Vencimiento de la cuota vencida más antigua; nulo al día.</summary>
+    public DateTime? PastDueSince { get; init; }
+    /// <summary>Historial de atrasos (no afecta el estado).</summary>
+    public int MaxDaysPastDue { get; init; }
+    public DateTime? LastPastDueAt { get; init; }
+    public DateTime? LastCuredAt { get; init; }
+
+    /// <summary>Cómo se recalcula el plan al abonar a capital: ReduceTerm | ReduceInstallment.</summary>
+    public string PrepaymentRecalculation { get; init; } = "ReduceTerm";
 
     public static LoanSummaryResponse FromReadModel(LoanSummaryReadModel model) => new()
     {
@@ -42,6 +56,14 @@ public record LoanSummaryResponse
         NextPaymentAmount = model.NextPaymentAmount,
         CreatedAt = model.CreatedAt,
         DisbursedAt = model.DisbursedAt,
-        PaidOffAt = model.PaidOffAt
+        PaidOffAt = model.PaidOffAt,
+        RiskCategory = model.RiskCategory,
+        EstimatedProvision = model.EstimatedProvision,
+        OverdueAmount = model.OverdueAmount,
+        PastDueSince = model.PastDueSince,
+        MaxDaysPastDue = model.MaxDaysPastDue,
+        LastPastDueAt = model.LastPastDueAt,
+        LastCuredAt = model.LastCuredAt,
+        PrepaymentRecalculation = model.PrepaymentRecalculation
     };
 }

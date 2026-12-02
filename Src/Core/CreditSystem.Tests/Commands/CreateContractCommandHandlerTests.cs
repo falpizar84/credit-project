@@ -269,7 +269,7 @@ public class CreateContractCommandHandlerTests
     {
         var loan = JobTestSupport.ActiveLoan();
         loan.RecordMissedPayment(1, DateTime.UtcNow.AddDays(-10), Money.Zero(loan.State.Principal.Currency));
-        loan.State.Status.Should().Be(ContractStatus.Delinquent);
+        loan.State.Status.Should().Be(ContractStatus.PastDue);
         (await RunWithExistingLoansAsync(loan)).Should().BeTrue();
     }
 
